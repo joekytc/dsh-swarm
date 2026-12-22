@@ -702,6 +702,40 @@ describe('v2 role contract reaches the real model prompt', () => {
     }
   });
 
+  it('holds a conflicting session until the binding is restored and checks it again on continuation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-binding-recovery-'));
+    const service = new KanbanService(new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
+    try {
+      const { chain } = await v2Chain(service, dir);
+      const task = await createAdmittedW2(service, chain.id, 'W2 binding');
+      const captured: string[] = [];
+      const { agents } = v2Agents(captured, undefined, true, 'user');
+      const runner = new AgentRunner(fakeCtx(agents) as never, service,
+        stubConfigProvider({ storageDir: dir }), {} as never, { provider: 'test', model: 'test-model' });
+      let identity = await reserveAttempt(service, chain.id, task.id);
+      createdSessions.get(agents)!.set(identity.sessionId, '/different-workspace');
+      for (const requestId of ['before-repair', 'after-repair']) {
+        await runner.runTask(task.id, identity);
+        const state = service.snapshotSync();
+        expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+        expect(agents.create).not.toHaveBeenCalled();
+        expect(agents.resume).not.toHaveBeenCalled();
+        const stop = state.events.findLast(event => event.taskId === task.id && event.kind === 'runtime/interrupted')!;
+        expect(stop.payload).toMatchObject({ identity, code: 'activity-unknown', category: 'session-protocol' });
+        const next = await runtimeControlFor(service).continueFromBoard({
+          requestId, target: identity.target, expectedInterruptionId: String(stop.payload.id),
+        }, quiescenceHostStub());
+        if (!next.ok) throw new Error(next.detail);
+        identity = await service.reserveRuntimeAttempt(identity.target, next.roundId);
+      }
+      createdSessions.get(agents)!.delete(identity.sessionId);
+      await runner.runTask(task.id, identity);
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      expect(captured).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('binds a reused Agent to the second dispatch digest, not the old setup closure', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v2-live-dispatch-'));
     const service = new KanbanService(new FileEventStore(dir), undefined,

@@ -353,7 +353,14 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   //（kanban_reopen_chain / kanban_waive_review）——按 exec.agent 身份校验（服务层再校验 can()），
   // 角色 toolsets 名单不动（角色工具面零暴露）。
   const readOnly = new Set(['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_comment', 'kanban_reopen_chain', 'kanban_waive_review']);
-  for (const tool of buildKanbanTools(service, caller, () => ctx.get('agents') as WaiverAgents | undefined)) {
+  const waiverHost = (): RuntimeQuiescenceHost => ({
+    agents: ctx.get('agents') as RuntimeQuiescenceHost['agents'],
+    terminals: ctx.get('terminals') as RuntimeQuiescenceHost['terminals'],
+    jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
+    subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
+  });
+  for (const tool of buildKanbanTools(service, caller, () => ctx.get('agents') as WaiverAgents | undefined,
+    undefined, undefined, undefined, undefined, waiverHost)) {
     const name = (tool as { name?: string }).name;
     if (name && readOnly.has(name)) registry.register(tool);
   }

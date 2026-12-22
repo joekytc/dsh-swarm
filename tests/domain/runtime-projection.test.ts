@@ -579,7 +579,7 @@ describe('runtime projection', () => {
     expect(project([...history, { ...retry, at: 100 }]).runtime.attempts.size).toBe(2);
   });
 
-  it('auto-continues only system-managed interruptions after their delay and within the round budget', () => {
+  it('auto-continues only system-managed interruptions and keeps the budget cumulative across separate cycles', () => {
     const base = activeTaskEvents();
     const executing = event(2, 'ch_v2', 'chain/executing', {});
     const shifted = base.slice(2).map(entry => ({ ...entry, seq: entry.seq + 1, at: entry.at + 1 }));
@@ -611,6 +611,10 @@ describe('runtime projection', () => {
         requestId: `auto:${index}`, target: taskTarget, expectedInterruptionId: `old-${index}`,
         controlRef: `board:auto:${index}`, sourceKind: 'board', roundId: 'round-1', qualityScope: [],
       });
+      if (index === 1) {
+        expect(runtimeAutoRecoveryDue({ ...state, runtime: { ...state.runtime, continueReceipts: receipts } }, task, 5009))
+          .toMatchObject({ interruptionId: 'stop-recover', autoCount: 2 });
+      }
     }
     expect(runtimeAutoRecoveryDue({ ...state, runtime: { ...state.runtime, continueReceipts: receipts } }, task, 5009)).toBeNull();
 

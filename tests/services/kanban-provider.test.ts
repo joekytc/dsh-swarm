@@ -1,3 +1,4 @@
+import { bindRuntimeIdentity } from '../../src/services/runtime-identity-binding.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -305,7 +306,7 @@ async function providerBranchFixture(explicitBase: boolean, enableInternalExecut
   contracts.docsVerifications.set('docs-proof', { chainId: task.chainId, taskId: task.id, sessionId: task.sessionId,
     itemId: item.id, category: 'satisfied', commitHash: baselineSha, policyRef: policy.ref, planRef: plan.ref } as never);
   const snapshot = mockSnapshot(provider.service, state);
-  return { root, repo, worktree, provider, fixture, task, policy, plan, context, snapshot, baselineSha };
+  return { root, repo, worktree, provider, fixture, task, policy, plan, context, snapshot, baselineSha, ctx };
 }
 
 async function multiGateFixture(docs: boolean) {
@@ -374,6 +375,22 @@ async function multiGateFixture(docs: boolean) {
 }
 
 describe('per-repository delivery evidence', () => {
+  it('keeps missing GREEN correctable for a running D with an available verification adapter', async () => {
+    const f = await multiGateFixture(false);
+    try {
+      f.task.status = 'running';
+      const execute = vi.fn();
+      f.ctx.provide('shell' as never, { resolve: vi.fn(), execute } as never);
+      vi.spyOn(f.provider.service, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 0 });
+      const result = await f.provider['evaluateGateV2'](f.task, f.context, undefined, false);
+      expect(execute).not.toHaveBeenCalled();
+      expect(result.outcome).toMatchObject({
+        kind: 'correctable', code: 'green-verification-required', paths: ['plan.items.secondary'],
+        nextAction: expect.stringMatching(/kanban_verify.*secondary/),
+      });
+    } finally { await f.dispose(); }
+  });
+
   it('formal completion hook reports missing d-gate evidence without starting GREEN', async () => {
     const f = await multiGateFixture(false);
     try {
@@ -1384,6 +1401,17 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       expect(accepted.outcome.docsVerificationIds).toHaveLength(1);
       expect(provider.service.snapshotSync().contracts?.docsVerifications.size).toBe(1);
 
+      // An external file inserted after the anchor was bound must enter the
+      // trusted changed-file scope rather than being ignored as pre-existing.
+      writeFileSync(join(worktree, 'external-new.ts'), 'inserted after anchor\n');
+      const untrackedOutOfScope = await gate.evaluateGateV2(task, {
+        protocol: 2, ...scope, selectedFiles: ['README.md'],
+      });
+      expect(untrackedOutOfScope.outcome).toMatchObject({
+        ok: false, kind: 'correctable', code: 'docs-scope-violation',
+      });
+      unlinkSync(join(worktree, 'external-new.ts'));
+
       const state = provider.service.snapshotSync();
       state.tasks.set(task.id, { ...state.tasks.get(task.id)!, status: 'done', body: `TARGET_REPO=${repo}` });
       state.chains.set(chain.id, { ...state.chains.get(chain.id)!, specCardId: 'docs-spec' });
@@ -1509,7 +1537,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   }, 30000);
 
-  it('runs one system GREEN, persists its run/assessment, and completes only with the bound greenRunRef', async () => {
+  it.each([false, true])('runs one system GREEN, persists its run/assessment, and completes only with the bound greenRunRef (explicit=%s)', async explicit => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -1546,7 +1574,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
+    const provider = explicit ? new KanbanProvider(ctx, providerCfg, configProvider) : providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -1628,6 +1656,29 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         },
         completedAt: Date.now(),
       };
+      if (explicit) {
+        const identity = svc.currentRuntimeIdentityForTask(d.id, d.sessionId)!;
+        expect(identity).toBeTruthy();
+        await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id }))
+          .rejects.toThrow(/green-verification-required.*kanban_verify/);
+        const rejected = svc.snapshotSync();
+        expect(rejected.tasks.get(d.id)?.status).toBe('running');
+        expect(rejected.events.findLast(event => event.kind === 'task/completion-rejected')?.payload)
+          .toMatchObject({ failureFact: { owner: 'agent', disposition: 'correctable' }, fields: ['plan.items.' + item.id] });
+        expect(shellCalls).toBe(0);
+        const agent = { id: d.sessionId, session: { header: { id: d.sessionId, cwd: wt } } };
+        bindRuntimeIdentity(agent, identity);
+        const verify = buildContractTools({
+          kanban: svc, getCaller: () => ({ actor: 'd', boundTaskId: d.id }),
+          executionFor: input => provider.contractExecutionForTool(input),
+          verifyDItems: input => provider['verifyDItems'](input),
+        }).find(tool => tool.name === 'kanban_verify')!;
+        const result = await (verify as { execute(args: unknown, exec: unknown): Promise<unknown> })
+          .execute({ itemIds: [item.id] }, { agent });
+        expect(result).toMatchObject({ ok: true, completeEligible: true });
+        expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
+        expect(shellCalls).toBe(1);
+      }
       const done = await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id });
       expect(done.status).toBe('done');
       expect(shellCalls).toBe(1);
@@ -1652,6 +1703,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       expect(shellCalls).toBe(1);
       await svc.completeTask(d.id, originalHandoff, 'd', { boundTaskId: d.id });
       expect(shellCalls).toBe(1);
+      expect(svc.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === 'task/completed')).toHaveLength(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -85,6 +85,29 @@ function lastTurnErrorOf(agent: AgentLike): { code: string | null; message: stri
   return null;
 }
 
+const UPSTREAM_WAIT_REASONS: ReadonlySet<string> = new Set([
+  'p-delivery-required',
+  'pt-approval-required',
+  'w2-delivery-required',
+  'd-delivery-required',
+  'dt-approval-required',
+]);
+
+function sameParentIds(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((id, index) => id === b[index]);
+}
+
+function matchesPlannedCreate(
+  action: ReturnType<typeof nextContractAction>,
+  phase: VPhase,
+  parents: readonly string[],
+): boolean {
+  return action.kind === 'create' && action.phase === phase && sameParentIds(action.parentIds, parents);
+}
+
 function vEntry(
   id: string,
   text: string,
@@ -761,6 +784,8 @@ export class VOrchestrator {
                 'system',
               );
             }
+            orch.stallCount = 0;
+            this.onOrchChange?.();
             return; // 等 P 终态（不建 PT、不推进 phase）
           }
           const pHandoff = pTask ? fresh.handoffs.get(pTask.id) : null;
@@ -809,7 +834,12 @@ export class VOrchestrator {
             return;
           }
         }
-        if (latest && !terminal.includes(latest.status)) return; // 有在途评审卡 → 待命
+        if (latest && !terminal.includes(latest.status)) {
+          // 等待在途评审卡是上游事实等待，不消耗 V 零产出预算。
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          return;
+        }
         if (latest && terminal.includes(latest.status)) {
           {
             const action = nextContractAction({ board: state, cursor: orch }, chainId);
@@ -905,7 +935,11 @@ export class VOrchestrator {
         this.onOrchChange?.();
         continue;
       }
-      if (existing && !terminal.includes(existing.status)) return;
+      if (existing && !terminal.includes(existing.status)) {
+        orch.stallCount = 0;
+        this.onOrchChange?.();
+        return;
+      }
 
       // 语义父任务：从链上已终态任务推断当前阶段的输入来源（如 pt→p、w2→p、d→w2、dt→d），
       // 使 V 建卡显式携带 parents；即便 V 漏填，createTask 兜底也会自动补上（双保险）。
@@ -955,6 +989,8 @@ export class VOrchestrator {
               'system',
             );
           }
+          orch.stallCount = 0;
+          this.onOrchChange?.();
           return;
         }
       }
@@ -975,6 +1011,8 @@ export class VOrchestrator {
             'system',
           );
         }
+        orch.stallCount = 0;
+        this.onOrchChange?.();
         return;
       }
 
@@ -989,7 +1027,24 @@ export class VOrchestrator {
       if (chain.executionContractVersion === 2 && state.runtime.adoptedChains.has(chain.id)) {
         await this.openOrchestrationRound(chainId, orch.phase as RuntimePhase);
         state = await readBoardSnapshotAsync(this.kanban);
-        if (state.runtime.currentByTarget.get(runtimeTargetKey({ kind: 'orchestration', chainId, phase: orch.phase as RuntimePhase }))?.interruptionId) return;
+        if (state.runtime.currentByTarget.get(runtimeTargetKey({ kind: 'orchestration', chainId, phase: orch.phase as RuntimePhase }))?.interruptionId) {
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          return;
+        }
+      }
+
+      // The board can change while the orchestration round is being opened.
+      // Never ask V to create a card from a stale parent set or stale phase
+      // expectation; re-evaluate the fresh facts instead of consuming stall.
+      const refreshedAction = nextContractAction({ board: state, cursor: orch }, chainId);
+      const refreshedMissing = refreshedAction.kind === 'create'
+        ? missingParentDelivery(state, [...refreshedAction.parentIds], this.configProvider.getEffective().wikiVault?.baseUrl)
+        : [];
+      if (!matchesPlannedCreate(refreshedAction, orch.phase, parents) || refreshedMissing.length > 0) {
+        orch.stallCount = 0;
+        this.onOrchChange?.();
+        continue;
       }
 
       // 2026-09-03 P/PT 定位决议：D 卡创建上下文注入 PT pass 留档的非阻塞建议（评审遗留建议随卡传递）。
@@ -1107,27 +1162,49 @@ export class VOrchestrator {
         if (guardReplay) {
           console.error('[dsh-swarm][debug] V turn synthesized by gateway (from-cache/from-security-guard, usage=0) chain=' + chainId + ' phase=' + orch.phase + ' — 缓存/护栏污染嫌疑，按零产出计 stall');
         }
+        const outcome = agent
+          ? toolCallOutcome(sessionEventsOf(agent), new Set(['kanban_create']))
+          : { kind: 'unknown' as const };
+        const cause = classifyCreateFailure({ hasSession: agent !== null, outcome, turnError: turnAbort });
+        const committedAction = nextContractAction({ board: committedState, cursor: orch }, chainId);
+        const freshParents = resolveTaskParents(
+          committedState.tasks.values(), chainId, expect.assignee, expect.mode,
+        );
+        let committedParentUnresolved = false;
+        if (orch.phase === 'w3' && chain.executionContractVersion === 2) {
+          committedParentUnresolved = !w3ParentsWithFinalD(committedState, chainId, freshParents).ok;
+        }
+        const committedMissing = missingParentDelivery(
+          committedState, parents, this.configProvider.getEffective().wikiVault?.baseUrl,
+        );
+        const upstreamWait = committedAction.kind === 'wait' && UPSTREAM_WAIT_REASONS.has(committedAction.reason);
+        const parentFactChanged = committedParentUnresolved
+          || upstreamWait
+          || (committedAction.kind === 'create' && committedAction.phase === orch.phase
+            && !sameParentIds(committedAction.parentIds, parents))
+          || committedMissing.length > 0;
+        if (parentFactChanged) {
+          // A parent completion or other phase fact won the race while V was
+          // running. The turn did not fail against the current expectation.
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          continue;
+        }
         orch.stallCount = (orch.stallCount ?? 0) + 1;
         if (orch.stallCount > VOrchestrator.STALL_REWAKE_LIMIT) {
-          const anchor = chainTasks.filter((t) => terminal.includes(t.status)).at(-1) ?? chainTasks.at(-1);
-          // The cause decides the owner: a refused tool is a server answer, a
-          // missing call is sampling noise, and an unreadable outcome is
-          // neither. The retry budget stays the same; only the diagnosis
-          // becomes specific.
-          const outcome = agent
-            ? toolCallOutcome(sessionEventsOf(agent), new Set(['kanban_create']))
-            : { kind: 'unknown' as const };
-          const cause = classifyCreateFailure({ hasSession: agent !== null, outcome, turnError: turnAbort }).detail;
+          const freshChainTasks = [...committedState.tasks.values()]
+            .filter((t) => t.chainId === chainId && !isReplacedTask(t));
+          const anchor = freshChainTasks.filter((t) => terminal.includes(t.status)).at(-1) ?? freshChainTasks.at(-1);
           if (anchor) {
-            if (!state.events.some((e) => e.taskId === anchor.id && e.kind === 'task/commented' && String(e.payload['body'] ?? '').startsWith('[create-failed]'))) {
-              await this.kanban.comment(anchor.id, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}，已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次）。原因：${cause}。请按该原因核对工具 schema 或模型输出后人工处理。`, 'system');
+            if (!committedState.events.some((e) => e.taskId === anchor.id && e.kind === 'task/commented' && String(e.payload['body'] ?? '').startsWith('[create-failed]'))) {
+              await this.kanban.comment(anchor.id, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}，已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次）。原因：${cause.detail}。请按该原因核对工具 schema 或模型输出后人工处理。`, 'system');
             }
           } else {
             console.error(`[dsh-swarm][debug] V create-failed (zero tasks, no anchor card to comment): chain=${chainId} phase=${orch.phase} stallCount=${orch.stallCount} — 已置链级 blocked（防线A）`);
           }
           // 防线A：超限不再只显形评论——零任务链从此有数据侧终态（人工恢复=kanban_reopen_chain）
           try {
-            await this.kanban.blockChain(chainId, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}），已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次；原因：${cause}`);
+            await this.kanban.blockChain(chainId, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}），已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次；原因：${cause.detail}`);
           } catch (err) {
             console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
           }

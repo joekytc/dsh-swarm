@@ -14,6 +14,20 @@ describe('EventWaker', () => {
     await waker.onEvent(ev(1, 'spec-card/approved', 'ch_1'));
     expect(wakes).toEqual(['ch_1']);
   });
+  it('wakes V only for a continued orchestration round', async () => {
+    const wakes: string[] = [];
+    const waker = new EventWaker({}, {} as never);
+    waker.setWakeImpl(async (chainId) => { wakes.push(chainId); });
+    const round = (seq: number, target: Record<string, unknown>, cause: string): KanbanEvent => ({
+      seq, chainId: 'ch_1', taskId: null, kind: 'runtime/round-opened',
+      payload: { target, cause, roundId: `r-${seq}`, previousRoundId: `r-${seq - 1}`, controlRef: 'ctl', policySnapshot: {} },
+      author: 'system', at: seq,
+    });
+    await waker.onEvent(round(1, { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, 'continue'));
+    await waker.onEvent(round(2, { kind: 'orchestration', chainId: 'ch_1', phase: 'pt' }, 'initial'));
+    await waker.onEvent(round(3, { kind: 'orchestration', chainId: 'ch_1', phase: 'pt' }, 'continue'));
+    expect(wakes).toEqual(['ch_1']);
+  });
   it('does not wake V on chain/created (v2: V only acts after spec approval)', async () => {
     const wakes: string[] = [];
     const waker = new EventWaker({ on: () => () => {} } as never, {} as never);

@@ -227,6 +227,31 @@ function isAbsentSessionCatalog(error: unknown): boolean {
     && (error as { code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND';
 }
 
+function readAgents(host: RuntimeQuiescenceHost): RuntimeQuiescenceAgent[] {
+    const values = host.agents.list();
+    if (!Array.isArray(values) || values.some(agent => !agent || typeof agent.id !== 'string' || !agent.id.trim())) {
+      throw new Error('runtime host quiescence: live Agent inventory is invalid');
+    }
+    return values;
+}
+
+/** Read-only: a job or child without a verified owner must never be stopped here. */
+export async function emptyHostHistory(sessionId: string, host: RuntimeQuiescenceHost): Promise<boolean> {
+  // Terminal sessions are owned by an exact live Agent object. With no live
+  // owner and no persisted launch/claim history, no terminal can belong to
+  // this session. Requiring the terminal capability itself to be absent makes
+  // the never-launched path unreachable on hosts that always register it.
+  const empty = () => !host.agents.get(sessionId) && !readAgents(host).some(agent => agent.id === sessionId)
+    && readOwnedJobs(host, sessionId).length === 0;
+  if (!empty()) return false;
+  try {
+    if ((await readDescendants(host, sessionId, DEFAULT_QUIESCENCE_TIMEOUT_MS)).length) return false;
+  } catch (error) {
+    if (!isAbsentSessionCatalog(error)) throw error;
+  }
+  return empty();
+}
+
 /** Verify a vanished Agent's jobs and descendant catalog before recording quiescence. */
 export async function quiesceMissingRuntimeAgent(
   sessionId: string,
@@ -242,14 +267,7 @@ export async function quiesceMissingRuntimeAgent(
   if (host.agents.get(sessionId)) {
     throw new Error('runtime host quiescence: Agent is present; live-Agent quiescence is required');
   }
-  const readAgents = () => {
-    const values = host.agents.list();
-    if (!Array.isArray(values) || values.some(agent => !agent || typeof agent.id !== 'string' || !agent.id.trim())) {
-      throw new Error('runtime host quiescence: live Agent inventory is invalid');
-    }
-    return values;
-  };
-  if (readAgents().some(agent => agent.id === sessionId)) {
+  if (readAgents(host).some(agent => agent.id === sessionId)) {
     throw new Error('runtime host quiescence: Agent registry is inconsistent');
   }
   if (host.terminals && !options.settledFailure) {
@@ -269,11 +287,11 @@ export async function quiesceMissingRuntimeAgent(
   if (descendants.some(descendant => descendant.activity === 'running')) {
     throw new Error('runtime host quiescence: descendant activity remains');
   }
-  const liveDescendantAgentIds = readAgents().filter(agent => descendantIds.has(agent.id)).map(agent => agent.id);
+  const liveDescendantAgentIds = readAgents(host).filter(agent => descendantIds.has(agent.id)).map(agent => agent.id);
   if (liveDescendantAgentIds.length > 0) {
     throw new Error(`runtime host quiescence: descendant Agent activity remains: ${liveDescendantAgentIds.join(', ')}`);
   }
-  if (host.agents.get(sessionId) || readAgents().some(agent => agent.id === sessionId)) {
+  if (host.agents.get(sessionId) || readAgents(host).some(agent => agent.id === sessionId)) {
     throw new Error('runtime host quiescence: Agent reappeared during verification');
   }
   let finalDescendants: Extract<RuntimeQuiescenceDescendant, { kind: 'child' }>[] = [];
@@ -286,7 +304,7 @@ export async function quiesceMissingRuntimeAgent(
     throw new Error('runtime host quiescence: descendant activity remains');
   }
   const finalDescendantIds = new Set(finalDescendants.map(descendant => descendant.id));
-  const finalLiveDescendantAgentIds = readAgents().filter(agent => finalDescendantIds.has(agent.id)).map(agent => agent.id);
+  const finalLiveDescendantAgentIds = readAgents(host).filter(agent => finalDescendantIds.has(agent.id)).map(agent => agent.id);
   if (finalLiveDescendantAgentIds.length > 0) {
     throw new Error(`runtime host quiescence: descendant Agent activity remains: ${finalLiveDescendantAgentIds.join(', ')}`);
   }

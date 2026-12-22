@@ -404,7 +404,7 @@ function validateBlockedDispositionReceipt(
     const targetKey = runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id });
     if ([...state.runtime.attempts.values()].some(attempt => runtimeTargetKey(attempt.identity.target) === targetKey)
       || [...state.runtime.launches.values()].some(launch => runtimeTargetKey(launch.identity.target) === targetKey)
-      || state.events.some(prior => prior.taskId === task.id && prior.kind === 'task/session-created')) {
+      || state.events.some(prior => prior.taskId === task.id && (prior.kind === 'task/session-created' || prior.kind === 'task/claimed'))) {
       throw new Error('projection: never-launched proof conflicts with persisted runtime history');
     }
   } else {

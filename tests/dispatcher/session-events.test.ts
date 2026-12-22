@@ -1,6 +1,6 @@
 // tests/dispatcher/session-events.test.ts
 import { describe, it, expect } from 'vitest';
-import { replayModel, isGuardSynthesizedReply, GUARD_SYNTH_REPLAY_MODELS, turnEndOf, lastTurnEnd, isRunCodeDispatchEvent, RUN_CODE_DISPATCH_EVENT_TYPES, sumTurnUsage } from '../../src/dispatcher/session-events.js';
+import { replayModel, isGuardSynthesizedReply, GUARD_SYNTH_REPLAY_MODELS, turnEndOf, lastTurnEnd, isRunCodeDispatchEvent, RUN_CODE_DISPATCH_EVENT_TYPES, sumTurnUsage, toolCallOutcome } from '../../src/dispatcher/session-events.js';
 
 const msgEvent = (responseModel: string | null, live = false) => (live
   ? { type: 'assistant/message', seq: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'x' }], source: { replayState: { response: { responseModel } } } } }
@@ -142,5 +142,40 @@ describe('sumTurnUsage（提示词预算埋点的用量聚合）', () => {
   it('retains an explicit zero usage report when the provider marks no replay', () => {
     expect(sumTurnUsage([call(2, { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 })], 0))
       .toEqual({ calls: 1, input: 0, cached: 0, cacheWrite: 0, out: 0, cacheReadSamples: 1, cacheWriteSamples: 0 });
+  });
+});
+
+describe('toolCallOutcome（SDK 原始工具结果边界）', () => {
+  const names = new Set(['kanban_create']);
+
+  it('reads raw SDK tool/result content and host error info as a rejection', () => {
+    const outcome = toolCallOutcome([
+      { type: 'tool/call', seq: 1, data: { turn: 1, step: 1, callId: 'call-1', name: 'kanban_create', arguments: '{}' } },
+      { type: 'tool/result', seq: 2, data: {
+        turn: 1, step: 1, error: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+        message: {
+          role: 'tool', source: { kind: 'tool', callId: 'call-1' }, toolCallId: 'call-1',
+          content: [{ type: 'text', text: 'Error: invalid arguments: "assignee" must be one of w,d' }], isError: true,
+        },
+      } },
+    ], names);
+    expect(outcome).toEqual({
+      kind: 'tool-rejected',
+      failures: [{ name: 'kanban_create', detail: expect.stringContaining('invalid arguments') }],
+    });
+  });
+
+  it('treats a host error object as failure even when message.isError is absent', () => {
+    const outcome = toolCallOutcome([
+      { type: 'tool/call', seq: 1, data: { callId: 'call-2', name: 'kanban_create', arguments: {} } },
+      { type: 'tool/result', seq: 2, data: {
+        message: { role: 'tool', toolCallId: 'call-2', content: [] },
+        error: { name: 'HostError', code: 'admission-rejected', reason: 'phase card admission has no expected card for phase d' },
+      } },
+    ], names);
+    expect(outcome).toEqual({
+      kind: 'tool-rejected',
+      failures: [{ name: 'kanban_create', detail: 'phase card admission has no expected card for phase d' }],
+    });
   });
 });

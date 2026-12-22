@@ -660,7 +660,7 @@ export declare class KanbanService {
     recordRuntimeToolUse(identityInput: RuntimeIdentity, useInput: RuntimeToolUse): Promise<RuntimeToolUseAdmission>;
     /** Persist dispatch and final outcomes separately; a late result remains attached to its original attempt. */
     recordRuntimeToolResult(identityInput: RuntimeIdentity, callId: string, stage: 'dispatch' | 'final', outcome: RuntimeToolResult['outcome'], suppliedCode: string | null, evidenceRefs?: string[]): Promise<void>;
-    /** Derive quality scope only from a persisted GREEN-limit interruption and current approved plan. */
+    /** Derive the exact finite-window scope a persisted limit interruption may grant. */
     runtimeQualityScopeForInterruption(targetInput: RuntimeTarget, interruptionId: string): string[];
     /** Persist a verified blocker and settle its reserved/active runtime attempt atomically. */
     blockRuntimeTask(identityInput: RuntimeIdentity, reason: string, category?: RuntimeFailureCategory, blocker?: {
@@ -671,10 +671,10 @@ export declare class KanbanService {
     interruptRuntime(identityInput: RuntimeIdentity | null, reason: RuntimeInterruption): Promise<void>;
     /** Record the rework-budget exhaustion of one review lineage on the live V2 attempt.
      *  The lineage keeps its history; only the current attempt is interrupted so a trusted
-     *  continuation can grant the next finite window. */
+     *  continuation can grant the next finite window. Selection and write share one
+     *  serialized batch so a concurrent identity rebind cannot orphan the interruption. */
     interruptReworkLimit(input: {
         chainId: string;
-        taskId: string;
         role: 'pt' | 'dt';
         reviewRootId: string;
         detail: string;
@@ -897,8 +897,20 @@ export declare class KanbanService {
         source?: AcceptanceHumanSource;
     }, actor: Actor): Promise<string>;
     /** 人工评审豁免（2026-09-15 恢复能力）：仅 human；要求目标 reviewStatus ∈ {failed, gave-up}（防误豁免 passed/pending）。
-     *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。 */
-    waiveReview(reviewTaskId: string, targetTaskId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
+     *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。
+     *  当该评审阶段仍有 rework-limit 门禁时，豁免必须附带服务端验证的门禁释放凭证：
+     *  同一批次里为该阶段开一个新 round（保留已结算 attempt 的历史，不伪造 attempt），
+     *  释放只认这一条 lineage 的 rework-limit 中断，绝不顺带清掉同阶段的其它中断。 */
+    waiveReview(reviewTaskId: string, targetTaskId: string, reason: string, actor: Actor, authority?: RuntimeControlReceipt): Promise<KanbanEvent>;
+    /**
+     * The runtime release a review waiver owns, as part of the same batch.
+     *
+     * The waiver is a human disposition of one review lineage and never grants a
+     * new quality window. Releasing the phase gate opens a fresh round so the
+     * next V turn can bind a new attempt; the settled attempt of the interrupted
+     * round stays in the audit history and is never rewritten.
+     */
+    private waiverGateReleaseEvents;
     /** 评审失败返工卡创建（评审失败闭环）：原任务保持 done（不可变），新建返工卡继承 rework 字段。
      *  仅 system（can('create-rework-task')=system）；V 建执行卡、system 建返工卡。
      *  语义（2026-09-07 修正）：返工=该卡自己的独立会话——resumeSessionId 不继承源卡会话（置 null），

@@ -1,4 +1,5 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
+import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import { CompletionRejected, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
 import { publicationInputErrors, recentRejections } from '../domain/role-contract.js';
 import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
@@ -321,7 +322,8 @@ function withRecovery(def: ToolDefinition, service: KanbanService): ToolDefiniti
 }
 
 export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras,
-  publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>) {
+  publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>,
+  getHost?: () => RuntimeQuiescenceHost | undefined) {
   const combined = !!publish && (role === 'w2' || role === 'w3');
   const metadataParameter = buildMetadataParameter(role, additionalRepos);
   return [
@@ -682,7 +684,9 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         if (!reviewTask) throw new Error('unknown review task: ' + args.taskId);
         const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
         if (!target) throw new Error('review target not resolvable for ' + args.taskId);
-        const ev = await waiveReviewAndCancel(service, args.taskId, target.root.id, args.reason, caller.actor, getAgents?.());
+        const ev = await waiveReviewAndCancel(
+          service, args.taskId, target.root.id, args.reason, caller.actor, getAgents?.(), getHost?.(),
+        );
         return ev as unknown as JsonValue;
       },
     }),

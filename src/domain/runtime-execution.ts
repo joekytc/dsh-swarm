@@ -2,6 +2,8 @@ import type { BoardState, Role, Task, TaskMode } from './types.js';
 import type { RepoBinding } from './execution-contract.js';
 import { reviewDeliveryTarget } from './current-review-evidence.js';
 import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
+import { countTrueGreenFailures } from './contract-budget.js';
+import { approvedRepoBindings, matchesApprovedRepoBaseline } from './contract-policy.js';
 import { validateDeliveryReviewTargetShape, validatePlanReviewTargetShape } from './review-target.js';
 
 export const RUNTIME_EVENT_KINDS = [
@@ -82,10 +84,12 @@ export interface RuntimeIdentity {
 export interface RuntimeControlReceipt {
   controlId: string;
   origin: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
-  action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime';
+  action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime' | 'release-waived-gate';
   ownerSessionId: string;
   messageId: string;
   rpcId?: string;
+  /** Idempotency key of the persisted continuation request. */
+  requestId?: string;
   target: RuntimeTarget;
   expectedInterruptionId: string;
   qualityScope: string[];
@@ -662,6 +666,33 @@ export function resolveReworkSources(
   return sources;
 }
 
+/** Validate the approved repository/base binding of one persisted delivery anchor. */
+export function deliveryAnchorSourceIssue(
+  state: Pick<BoardState, 'tasks' | 'runtime' | 'handoffs' | 'contracts'>,
+  task: Task,
+  anchor: RuntimeDeliveryAnchor,
+): string | null {
+  const active = state.contracts?.active.get(task.chainId);
+  const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+  const bindings = policy ? approvedRepoBindings(policy.body) : [];
+  if (anchor.sourceTaskId && bindings.length > 1) {
+    resolveReworkSources(state, task.chainId, anchor.sourceTaskId, bindings, anchor);
+    return null;
+  }
+  if (anchor.sourceTaskId) {
+    const source = state.tasks.get(anchor.sourceTaskId);
+    const metadata = source ? state.handoffs.get(source.id)?.metadata : undefined;
+    if (!source || source.chainId !== task.chainId || source.assignee !== 'd' || source.mode !== 'execute'
+      || source.status !== 'done' || metadata?.['commit_hash'] !== anchor.baseSha) {
+      return 'rework delivery anchor must use the completed source D commit';
+    }
+    return null;
+  }
+  return matchesApprovedRepoBaseline(policy?.body, anchor.repoDir, anchor.baseSha)
+    ? null
+    : 'initial delivery anchor must use the approved repository baseline; bind repoDir and baseSha from the same approved policy binding, then retry';
+}
+
 export function emptyRuntimeIndex(): RuntimeIndex {
   return {
     adoptedChains: new Map(),
@@ -1214,6 +1245,315 @@ export interface RuntimeAutoRecovery {
 }
 
 /** Decide only from persisted runtime facts whether a system-managed interruption should continue itself. */
+// An empty current slot does not erase earlier attempts or session receipts.
+export function hasTaskRuntimeHistory(state: BoardState, task: Task): boolean {
+  const key = runtimeTargetKey({ kind: 'task', taskId: task.id, chainId: task.chainId });
+  if (state.runtime.currentByTarget.get(key)?.attemptId) return true;
+  for (const collection of [state.runtime.attempts, state.runtime.launches]) {
+    for (const value of collection.values()) if (runtimeTargetKey(value.identity.target) === key) return true;
+  }
+  return state.events.some(event => event.taskId === task.id && (event.kind === 'task/session-created' || event.kind === 'task/claimed'));
+}
+
+export function canCheckEmptyRound(state: BoardState, task: Task, stop: RuntimeInterruption): boolean {
+  return !stop.identity && stop.confidence === 'verified' && stop.target.kind === 'task'
+    && stop.target.taskId === task.id && stop.target.chainId === task.chainId
+    && state.runtime.currentByTarget.get(runtimeTargetKey(stop.target))?.interruptionId === stop.id
+    && !task.resumeSessionId && task.sessionId === 'kbn-' + task.id
+    && !hasTaskRuntimeHistory(state, task);
+}
+
+/** A resumed orchestration round can hit a gate before any V turn launches an attempt.
+ *  It is safe to close only when this round has no attempt/launch, the round was
+ *  opened by a trusted continuation, and that continuation recorded Host quiescence. */
+export function canCheckEmptyOrchestrationRound(
+  state: BoardState,
+  target: RuntimeTarget,
+  stop: RuntimeInterruption,
+): boolean {
+  if (target.kind !== 'orchestration' || stop.identity !== null
+    || stop.confidence !== 'verified' || runtimeTargetKey(stop.target) !== runtimeTargetKey(target)) return false;
+  const key = runtimeTargetKey(target);
+  const current = state.runtime.currentByTarget.get(key);
+  if (!current || current.interruptionId !== stop.id || current.attemptId !== null) return false;
+  const roundId = current.roundId;
+  if ([...state.runtime.attempts.values()].some(attempt =>
+    runtimeTargetKey(attempt.identity.target) === key && attempt.identity.roundId === roundId)) return false;
+  if ([...state.runtime.launches.values()].some(launch =>
+    runtimeTargetKey(launch.identity.target) === key && launch.identity.roundId === roundId)) return false;
+  return [...state.runtime.continueReceipts.values()].some(receipt =>
+    receipt.roundId === roundId && runtimeTargetKey(receipt.target) === key
+    && receipt.quiescence !== undefined);
+}
+
+const RUNTIME_ORCHESTRATION_PHASES: readonly RuntimePhase[] = ['p', 'pt', 'w2', 'd', 'dt', 'w3'];
+
+export function runtimeOrchestrationPhaseOrder(phase: RuntimePhase): number {
+  return RUNTIME_ORCHESTRATION_PHASES.indexOf(phase);
+}
+
+/** The latest orchestration round persisted for one chain. Phase advancement is a
+ *  durable round event, so every surface can agree on which stage still owns a gate. */
+export function latestRuntimeOrchestrationPhase(state: BoardState, chainId: string): RuntimePhase | null {
+  for (let index = state.events.length - 1; index >= 0; index--) {
+    const event = state.events[index]!;
+    if (event.chainId !== chainId || event.kind !== 'runtime/round-opened') continue;
+    const target = event.payload['target'];
+    if (!isPlainRecord(target) || target['kind'] !== 'orchestration' || target['chainId'] !== chainId) continue;
+    const phase = target['phase'];
+    if (typeof phase === 'string' && RUNTIME_ORCHESTRATION_PHASES.includes(phase as RuntimePhase)) {
+      return phase as RuntimePhase;
+    }
+  }
+  return null;
+}
+
+export function runtimeOrchestrationTargetIsCurrent(
+  state: BoardState,
+  target: RuntimeTargetOrchestration,
+): boolean {
+  return latestRuntimeOrchestrationPhase(state, target.chainId) === target.phase;
+}
+
+/** A persisted interruption can only be superseded after its attempt has settled. */
+export function runtimeCurrentAttemptSettledOrAbsent(
+  state: BoardState,
+  current: RuntimeCurrentTarget,
+): boolean {
+  if (current.attemptId === null) return true;
+  const targetKey = runtimeTargetKey(current.target);
+  return [...state.runtime.attempts.values()].some(attempt =>
+    runtimeTargetKey(attempt.identity.target) === targetKey
+    && attempt.identity.roundId === current.roundId
+    && attempt.identity.attemptId === current.attemptId
+    && attempt.status === 'settled');
+}
+
+export function activeRuntimeQualityContract(state: BoardState, chainId: string): {
+  policyRefKey: string;
+  planRefKey: string;
+  plan: NonNullable<ReturnType<NonNullable<BoardState['contracts']>['plans']['get']>>;
+} | null {
+  const active = state.contracts?.active.get(chainId);
+  const policyRef = active?.policyRef;
+  const planRef = active?.planRef;
+  const plan = planRef ? state.contracts?.plans.get(`${planRef.id}:${planRef.revision}`) : undefined;
+  if (!policyRef || !planRef || !plan || canonicalDigest(plan.ref) !== canonicalDigest(planRef)) return null;
+  return {
+    policyRefKey: `${policyRef.id}@${policyRef.revision}:${policyRef.digest}`,
+    planRefKey: `${planRef.id}@${planRef.revision}:${planRef.digest}`,
+    plan,
+  };
+}
+
+/** The one contract-scoped window query for a review lineage. */
+export function currentRuntimeReworkQualityWindow(
+  state: BoardState,
+  chainId: string,
+  role: 'pt' | 'dt',
+  reviewRootId: string,
+): RuntimeQualityWindow | undefined {
+  const approved = activeRuntimeQualityContract(state, chainId);
+  if (!approved) return undefined;
+  return [...state.runtime.qualityWindows.values()]
+    .filter(window => window.chainId === chainId && window.scope.kind === 'rework'
+      && window.scope.role === role && window.scope.reviewRootId === reviewRootId
+      && window.policyRef === approved.policyRefKey && window.planRef === approved.planRefKey)
+    .sort((left, right) => right.startingSeq - left.startingSeq)[0];
+}
+
+export function runtimeReworkWindowUsage(
+  state: BoardState,
+  windowId: string,
+  reviewRootId?: string,
+): number {
+  return [...state.runtime.reworkBindings.values()].filter(binding =>
+    binding.windowId === windowId
+    && (reviewRootId === undefined || binding.reviewRootId === reviewRootId)).length;
+}
+
+export function isVoidReviewTask(
+  task: Pick<Task, 'id' | 'mode' | 'status'>,
+  events: ReadonlyArray<{ taskId: string | null; kind: string }>,
+): boolean {
+  if (task.status !== 'archived') return false;
+  if (task.mode !== 'review-plan' && task.mode !== 'review-impl') return false;
+  return !events.some(event => event.taskId === task.id
+    && (event.kind === 'review/passed' || event.kind === 'review/failed' || event.kind === 'review/gave-up'));
+}
+
+/** Derive the exact finite-window scope an interruption may grant on continuation. */
+export function runtimeQualityScopeForInterruption(
+  state: BoardState,
+  target: RuntimeTarget,
+  interruption: RuntimeInterruption | undefined,
+): string[] {
+  if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) return [];
+  const approved = activeRuntimeQualityContract(state, target.chainId);
+  if (!approved) return [];
+  if (target.kind === 'orchestration' && !runtimeOrchestrationTargetIsCurrent(state, target)) return [];
+  if (interruption.code === 'green-limit') {
+    if (target.kind !== 'task') return [];
+    const task = state.tasks.get(target.taskId);
+    if (!task || task.chainId !== target.chainId || task.assignee !== 'd' || task.mode !== 'execute') return [];
+    const obligations = new Set(approved.plan.body.items.filter(item => item.method === 'automated')
+      .flatMap(item => item.obligationIds));
+    const evidenceScope = new Set(interruption.evidenceRefs
+      .filter(ref => ref.startsWith('quality-obligation:'))
+      .map(ref => ref.slice('quality-obligation:'.length)));
+    const contracts = state.contracts!;
+    return [...evidenceScope].filter(obligationId => {
+      const limit = contracts.budgetLimits.get(`${target.chainId}:${obligationId}`);
+      return obligations.has(obligationId) && Number.isSafeInteger(limit) && limit! > 0
+        && countTrueGreenFailures([...contracts.failureLedger.values()], target.chainId, obligationId) >= limit!;
+    }).sort();
+  }
+  if (interruption.code === 'rework-limit') {
+    const rootRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-root:'));
+    const roleRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-role:'));
+    const rootId = rootRef?.slice('rework-root:'.length).trim();
+    const role = roleRef?.slice('rework-role:'.length);
+    if (!rootId || (role !== 'pt' && role !== 'dt')) return [];
+    if (target.kind === 'task') {
+      const task = state.tasks.get(target.taskId);
+      if (!task || task.chainId !== target.chainId
+        || task.assignee !== role || task.mode !== (role === 'pt' ? 'review-plan' : 'review-impl')) return [];
+    } else if (target.phase !== role) return [];
+    const policy = state.runtime.adoptedChains.get(target.chainId);
+    const limit = policy?.maxReworksPerRole[role];
+    if (!policy || !Number.isSafeInteger(limit) || limit! <= 0) return [];
+    const window = currentRuntimeReworkQualityWindow(state, target.chainId, role, rootId);
+    if (!window) return [];
+    const used = runtimeReworkWindowUsage(state, window.id, rootId);
+    if (used < window.limit) return [];
+    return [`rework-role:${role}`, `rework-root:${rootId}`].sort();
+  }
+  return [];
+}
+
+export function runtimeContinuationWindowReady(
+  state: BoardState,
+  target: RuntimeTarget,
+  interruption: RuntimeInterruption,
+): boolean {
+  if (interruption.code === 'green-limit' || interruption.code === 'rework-limit') {
+    return runtimeQualityScopeForInterruption(state, target, interruption).length > 0;
+  }
+  return true;
+}
+
+/** A completed latest review card may carry the current phase's rework gate. The
+ *  card stays immutable; this one projection owns both the UI action and the
+ *  archive guard. */
+export function runtimeTerminalReviewGate(
+  state: BoardState,
+  task: Task,
+): { target: RuntimeTargetOrchestration; stop: RuntimeInterruption } | null {
+  if (task.status !== 'done') return null;
+  const chain = state.chains.get(task.chainId);
+  if (!chain || chain.status !== 'executing') return null;
+  const phase = task.assignee === 'pt' && task.mode === 'review-plan' ? 'pt'
+    : task.assignee === 'dt' && task.mode === 'review-impl' ? 'dt'
+      : null;
+  if (!phase) return null;
+  const latest = [...state.tasks.values()]
+    .filter(candidate => candidate.chainId === task.chainId
+      && candidate.assignee === task.assignee && candidate.mode === task.mode
+      && !isVoidReviewTask(candidate, state.events))
+    .at(-1);
+  if (latest?.id !== task.id) return null;
+  const target: RuntimeTargetOrchestration = { kind: 'orchestration', chainId: task.chainId, phase };
+  if (!runtimeOrchestrationTargetIsCurrent(state, target)) return null;
+  const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+  const stop = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
+  if (!stop || stop.code !== 'rework-limit'
+    || runtimeTargetKey(stop.target) !== runtimeTargetKey(target)
+    || !stop.evidenceRefs.includes(`rework-role:${phase}`)
+    || (!stop.identity && !canCheckEmptyOrchestrationRound(state, target, stop))
+    || !runtimeContinuationWindowReady(state, target, stop)) return null;
+  return { target, stop };
+}
+
+/**
+ * The one phase gate a human review waiver may release.
+ *
+ * A waiver is a human disposition of one review lineage, not a budget grant.
+ * It may only release the rework-limit interruption that belongs to the very
+ * lineage and role the waiver names, and only once the interrupted attempt
+ * has settled. Any other interruption on that phase (a newer one, a
+ * different code, another lineage) is not the waiver's to touch.
+ */
+export function runtimeWaiverReleaseGate(
+  state: BoardState,
+  target: RuntimeTargetOrchestration,
+  role: 'pt' | 'dt',
+  reviewRootId: string,
+): { target: RuntimeTargetOrchestration; interruption: RuntimeInterruption } | null {
+  if (!reviewRootId) return null;
+  const targetKey = runtimeTargetKey(target);
+  const current = state.runtime.currentByTarget.get(targetKey);
+  if (!current?.interruptionId) return null;
+  const interruption = state.runtime.interruptions.get(current.interruptionId);
+  if (!interruption || runtimeTargetKey(interruption.target) !== targetKey) return null;
+  if (interruption.code !== 'rework-limit' || interruption.category !== 'real-quality-failure') return null;
+  if (!interruption.evidenceRefs.includes(`rework-role:${role}`)) return null;
+  if (!interruption.evidenceRefs.includes(`rework-root:${reviewRootId}`)) return null;
+  if (!runtimeCurrentAttemptSettledOrAbsent(state, current)) return null;
+  return { target, interruption };
+}
+
+/**
+ * The one Host-quiescence rule every continuation path shares.
+ *
+ * A new round may only open when the previous Host activity is proven gone:
+ * a live attempt must have settled, an unknown-confidence stop must be bound
+ * to that attempt's own Agent, and a round that never launched must prove it.
+ * The rule returns the reason a continuation must stay fail-closed, or null
+ * when the continuation may proceed.
+ */
+export function runtimeContinuationQuiescenceIssue(
+  state: BoardState,
+  target: RuntimeTarget,
+  interruption: RuntimeInterruption,
+  quiescence: RuntimeBlockedDispositionQuiescence,
+): string | null {
+  const targetKey = runtimeTargetKey(target);
+  if (!interruption.identity) {
+    if (target.kind === 'task') {
+      const task = state.tasks.get(target.taskId);
+      if (!task || !canCheckEmptyRound(state, task, interruption)
+        || quiescence.kind !== 'never-launched' || quiescence.sessionId !== task.sessionId) {
+        return 'Reconcile the current attempt and host session before retrying.';
+      }
+    } else {
+      const evidence = quiescence.kind === 'host-agent' ? quiescence.evidence : undefined;
+      const priorAttempt = evidence
+        ? [...state.runtime.attempts.values()].find(attempt =>
+          runtimeTargetKey(attempt.identity.target) === targetKey
+          && attempt.status === 'settled'
+          && attempt.identity.sessionId === evidence.sessionId)
+        : undefined;
+      if (!canCheckEmptyOrchestrationRound(state, target, interruption) || !priorAttempt) {
+        return 'Reconcile the current attempt and host session before retrying.';
+      }
+    }
+  }
+  if (interruption.confidence === 'unknown' && (
+    !interruption.identity
+    || quiescence.kind !== 'host-agent'
+    || quiescence.evidence.sessionId !== interruption.identity.sessionId
+    || quiescence.evidence.agentId !== interruption.identity.sessionId
+    || quiescence.evidence.liveDescendantAgentIds.length > 0
+  )) {
+    return 'runtime activity could not be verified; continuation is held fail-closed';
+  }
+  if (interruption.identity) {
+    const attempt = state.runtime.attempts.get(runtimeAttemptKey(interruption.identity));
+    if (!attempt || attempt.status !== 'settled') return 'the interrupted attempt has not settled';
+  }
+  return null;
+}
+
 export function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: number): RuntimeAutoRecovery | null {
   if (task.status !== 'interrupted') return null;
   const chain = state.chains.get(task.chainId);
@@ -1224,7 +1564,8 @@ export function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: numbe
   const targetKey = runtimeTargetKey(target);
   const current = state.runtime.currentByTarget.get(targetKey);
   const interruption = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
-  if (!interruption?.identity || !AUTO_RECOVERY_CODES.has(interruption.code)
+  if (!interruption || (!interruption.identity && !canCheckEmptyRound(state, task, interruption))
+    || !AUTO_RECOVERY_CODES.has(interruption.code)
     || !AUTO_RECOVERY_CATEGORIES.has(interruption.category)
     || (interruption.code === 'unknown' && interruption.category === 'session-protocol')
     || /(?:permission[-_ ]?denied|unauthori[sz]ed|approval|authorization|未授权|授权|审批|豁免|预算|budget)/i.test(interruption.detail)

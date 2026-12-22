@@ -1,12 +1,63 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
-import { isAbsolute, relative, sep } from 'node:path';
-import type { RuntimeDeliveryAnchor, RuntimeIdentity } from '../domain/runtime-execution.js';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import type { RuntimeDeliveryAnchor, RuntimeDeliveryAnchorInput, RuntimeIdentity } from '../domain/runtime-execution.js';
 import { isPathInside } from '../dispatcher/target-repo.js';
 import { checkWorktreeBinding, worktreeGitEnv } from './worktree-binding.js';
 
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
+
+/** Stable digest of the untracked files present when the delivery anchor was first bound. */
+export function deliveryAnchorInitialDigest(files: readonly RuntimeDeliveryAnchorInput[]): string {
+  const hash = createHash('sha256');
+  for (const file of [...files].sort((left, right) => left.path.localeCompare(right.path))) {
+    hash.update(file.status);
+    hash.update('\0');
+    hash.update(file.path);
+    hash.update('\0');
+    if (file.sha256 !== null) hash.update(file.sha256);
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+async function readInitialUntrackedFiles(
+  root: string,
+  statusOutput: string,
+  signal?: AbortSignal,
+): Promise<RuntimeDeliveryAnchorInput[]> {
+  const files: RuntimeDeliveryAnchorInput[] = [];
+  for (const entry of statusOutput.split('\0').filter(Boolean)) {
+    assertNotCancelled(signal);
+    if (entry.length < 4 || entry[2] !== ' ' || entry.slice(0, 2) !== '??') {
+      throw new Error('approved delivery checkout is dirty; commit or stash changes before D starts');
+    }
+    const path = entry.slice(3);
+    if (!path || isAbsolute(path) || path.split('/').includes('..')) {
+      throw new Error('delivery worktree contains an invalid untracked path');
+    }
+    const absolute = join(root, path);
+    let info;
+    try { info = await lstat(absolute); }
+    catch { throw new Error('delivery worktree untracked file is unreadable: ' + path); }
+    if (!info.isFile() || info.isSymbolicLink()) continue;
+    const content = await readFile(absolute);
+    files.push({ path, status: '??', sha256: createHash('sha256').update(content).digest('hex') });
+  }
+  return files.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/** Return the recorded untracked files that are byte-for-byte unchanged now. */
+export function unmodifiedInitialDeliveryFiles(
+  files: readonly RuntimeDeliveryAnchorInput[] | undefined,
+  currentHashes: ReadonlyMap<string, string>,
+): string[] {
+  return (files ?? [])
+    .filter(file => file.status === '??' && file.sha256 !== null && currentHashes.get(file.path) === file.sha256)
+    .map(file => file.path)
+    .sort();
+}
 
 export interface ReworkDeliverySource {
   /** The system-recorded source delivery directory. */
@@ -167,12 +218,15 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   }
   const head = (await git(executionDir, ['rev-parse', '--verify', 'HEAD'], input.signal)).trim();
   if (head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
-  // Tracked changes alter the delivered code. Untracked files — the P
-  // checklist copy, for example — are not part of the commit and carry their
-  // own verification, so they must not block a delivery binding.
+  // Tracked changes alter the delivered code and still block a first bind.
+  // Pre-existing untracked files (the P checklist copy, for example) are
+  // recorded in the anchor so later delivery scope can distinguish them from
+  // external insertions instead of silently treating either as authored work.
   const status = await git(executionDir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], input.signal);
   if (Buffer.byteLength(status, 'utf8') !== 0) throw new Error('approved delivery checkout is dirty; commit or stash changes before D starts');
-  const statusBytes = Buffer.from('', 'utf8');
+  const untrackedStatus = await git(executionDir,
+    ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], input.signal);
+  const initialFiles = await readInitialUntrackedFiles(executionDir, untrackedStatus, input.signal);
   return {
     repoDir,
     commonGitDir,
@@ -180,8 +234,8 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
     branch,
     baseSha: input.baseSha.toLowerCase(),
     sourceTaskId: input.sourceTaskId,
-    initialStatusSha256: createHash('sha256').update(statusBytes).digest('hex'),
-    initialFiles: [],
+    initialStatusSha256: deliveryAnchorInitialDigest(initialFiles),
+    initialFiles,
     executionMode,
   };
 }
@@ -194,6 +248,7 @@ async function verifyPersistedAnchor(
   const identity = anchor.identity as RuntimeIdentity;
   const executionDirectoryKey: keyof RuntimeDeliveryAnchor = 'worktreeDir';
   if (anchor.chainId !== input.chainId || anchor.taskId !== input.taskId
+    || anchor.initialStatusSha256 !== deliveryAnchorInitialDigest(anchor.initialFiles)
     || identity.target.kind !== 'task' || identity.target.chainId !== input.chainId || identity.target.taskId !== input.taskId
     || anchor.repoDir !== expected.repoDir || anchor.commonGitDir !== expected.commonGitDir
     || anchor.branch !== expected.branch || anchor.baseSha.toLowerCase() !== input.baseSha.toLowerCase()

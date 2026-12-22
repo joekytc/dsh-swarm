@@ -68,18 +68,24 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
       </section>
     );
   };
+  const pendingRevisions = board.contracts
+    ? [...board.contracts.revisionRequests.values()].filter(request => request.chainId === task.chainId
+      && request.taskId === task.id
+      && board.contracts?.recoveries.get(`revision:${request.candidate.id}`)?.step === 'requested')
+    : [];
   const decision = chainDecision ?? (attention.kind === 'human-decision'
-    ? taskDecisionOf(task, board.events, attention, runtime)
+    ? taskDecisionOf(task, board.events, attention, runtime, pendingRevisions)
     : null);
   if (task.status === 'interrupted' && attention.kind === 'system') {
-    const manualRecovery = runtime.actions.some(action => action.kind === 'continue');
+    const manualRecovery = runtime.v2 || runtime.actions.some(action => action.kind === 'continue');
     return oneLineReceipt('error', '!', manualRecovery ? '中断' : '系统处理中',
       manualRecovery ? compactInterruptionReason(attention.reason) : '无需操作');
   }
   if (task.status === 'interrupted' && attention.kind === 'paused') {
     return oneLineReceipt('info', 'Ⅱ', '任务已暂停');
   }
-  if ((task.status === 'interrupted' || task.status === 'blocked') && attention.kind === 'human-decision') {
+  if ((task.status === 'interrupted' || task.status === 'blocked' || task.status === 'done')
+    && attention.kind === 'human-decision') {
     return (
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
         <strong>待你决定</strong>
@@ -91,6 +97,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
     );
   }
   if (task.status === 'blocked' && attention.kind === 'system') {
+    if (runtime.v2) return oneLineReceipt('error', '!', '已阻塞', waiting.nextStep);
     return oneLineReceipt('error', '!', '系统处理中', '无需操作');
   }
   if (task.status === 'failed') {

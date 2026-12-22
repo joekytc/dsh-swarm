@@ -27,7 +27,7 @@ import type { AgentModelOptions } from './model-candidates.js';
 import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import { reconcileChainPublications } from '../services/contract-publication.js';
-import { runtimeControlFor } from '../services/runtime-control.js';
+import { inventoryUnavailable, runtimeControlFor } from '../services/runtime-control.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import type { AuditEvidence, BoardState } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
@@ -184,7 +184,7 @@ export function buildDispatcherRuntime(
   const wakeAcceptance = makeWakeImpl(vOrch.wakeV.bind(vOrch), logFile, saveOrchsStrict, { strict: true });
   waker.setWakeImpl((chainId, acceptance) => acceptance ? wakeAcceptance(chainId) : wakeBestEffort(chainId));
   const runner = new AgentRunner(ctx, kanban, configProvider, wiki, defaultModel, { storageDir });
-  const watchdog = new Watchdog(kanban, config.dispatcher);
+  const watchdog = new Watchdog(kanban, config.dispatcher, agents);
   const dispatcher = new Dispatcher({
     kanban,
     runner,
@@ -201,8 +201,20 @@ export function buildDispatcherRuntime(
       const subagents = ctx.get('subagents') as RuntimeQuiescenceHost['subagents'] | undefined;
       const terminals = ctx.get('terminals') as RuntimeQuiescenceHost['terminals'] | undefined;
       if (!hostAgents || !jobs || !subagents) {
-        logToFile(logFile, `[auto-recovery] task=${taskId} skipped: host quiescence inventory unavailable`);
-        return;
+        const missing = [
+          !hostAgents ? 'agents' : null, !jobs ? 'jobs' : null, !subagents ? 'subagents' : null,
+        ].filter((name): name is string => name !== null);
+        logToFile(logFile, `[auto-recovery] task=${taskId} skipped: host quiescence inventory unavailable (${missing.join(', ')})`);
+        try {
+          const state = kanban.snapshotSync();
+          const marker = '[host-inventory-unavailable]';
+          if (!state.events.some(event => event.taskId === taskId && event.kind === 'task/commented'
+            && typeof event.payload['body'] === 'string' && event.payload['body'].startsWith(marker))) {
+            await kanban.comment(taskId, `${marker} Missing host services: ${missing.join(', ')}. `
+              + 'Automatic recovery is paused pending host reconciliation; no task was re-dispatched.', 'system');
+          }
+        } catch { /* the dispatcher log remains the audit fallback */ }
+        return 'not-attempted';
       }
       const result = await runtimeControlFor(kanban).continueFromBoard({
         requestId: `auto:${interruptionId}`,
@@ -211,6 +223,7 @@ export function buildDispatcherRuntime(
       }, { agents: hostAgents, jobs, subagents, ...(terminals ? { terminals } : {}) });
       if (!result.ok) {
         logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} code=${result.code} detail=${result.detail}`);
+        return result === inventoryUnavailable ? 'not-attempted' : 'declined';
       }
     },
     deliverVerification: async ({ taskId, chainId }) => {

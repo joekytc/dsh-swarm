@@ -91,6 +91,46 @@ describe('Watchdog', () => {
    *  in the card history. Reclaiming on that stale beat would kill the freshly
    *  claimed attempt on the first tick, so the newest claim or attempt start is
    *  the reclaim baseline. */
+  it('does not block an active V2 runtime attempt from the card heartbeat alone', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wd-v2-active-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'v2 watchdog active', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const store = (svc as unknown as { store: FileEventStore }).store;
+      await store.append({ chainId: chain.id, taskId: null, kind: 'chain/executing',
+        payload: {}, author: 'system', at: Date.now() });
+      const task = await seedV2TaskStateForDownstreamTest(svc, {
+        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await svc.openRuntimeRound(target);
+      const identity = await svc.reserveRuntimeAttempt(target, round.id);
+      await svc.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      // The host still owns this active attempt even though its old card
+      // heartbeat is older than the watchdog threshold.
+      const live = { id: identity.sessionId, status: 'running' as const, cancel: () => {}, whenIdle: async () => {} };
+      const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 3 },
+        { get: (id: string) => id === identity.sessionId ? live : undefined });
+      await wd.tick(Date.now() + 200_000);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not reclaim a re-claimed V2 task whose last heartbeat belongs to a dead attempt', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wd-v2-resume-'));
     const fixture = contractFixture();

@@ -92,6 +92,80 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(w3).not.toContain('prefetch_external');
     expect(w3).not.toContain('prefetch_kb');
   });
+  it.each(['w2', 'w3'] as const)('%s publishes through the bound tool and keeps prefetch scoped to W2', async phase => {
+    const names: string[] = [];
+    const taskId = 't_' + phase;
+    const parentId = 't_parent_' + phase;
+    const task = {
+      id: taskId, chainId: 'ch_w_role', assignee: 'w', mode: 'kb', status: 'running',
+      parents: [parentId], body: '', title: 'W', priority: 1, children: [], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-' + taskId,
+    };
+    const parent = {
+      id: parentId, chainId: 'ch_w_role', assignee: phase === 'w2' ? 'p' : 'd', status: 'done',
+      mode: phase === 'w2' ? 'openspec' : 'execute', parents: [], body: '', title: 'parent',
+      priority: 1, children: [taskId], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-' + parentId,
+    };
+    const publication = { publishForTask: vi.fn() };
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map<string, Record<string, unknown>>([[taskId, task], [parentId, parent]]),
+        chains: new Map([['ch_w_role', { id: 'ch_w_role', executionContractVersion: 2 }]]),
+        events: [],
+      }),
+    };
+    const ctx = {
+      tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) },
+      get: (name: string) => name === 'kanban' ? { contractPublicationService: () => publication } : undefined,
+    };
+    await installRoleTools(ctx as never, 'w', {
+      kanban: kanban as never, wiki: { baseUrl: 'http://kb', write: vi.fn(), read: vi.fn() } as never,
+      taskId, kbMode: 'remote',
+    });
+    expect(names).toContain('contract_publish');
+    expect(names).not.toContain('wiki_write');
+    expect(names).not.toContain('local_w_write');
+    for (const prefetch of ['prefetch_file', 'prefetch_external', 'prefetch_kb']) {
+      if (phase === 'w2') expect(names).toContain(prefetch);
+      else expect(names).not.toContain(prefetch);
+    }
+  });
+
+  it.each(['w2', 'w3'] as const)('%s local publishing exposes local_w_write without wiki_write', async phase => {
+    const names: string[] = [];
+    const taskId = 't_local_' + phase;
+    const parentId = 't_local_parent_' + phase;
+    const task = {
+      id: taskId, chainId: 'ch_w_local', assignee: 'w', mode: 'kb', status: 'running',
+      parents: [parentId], body: '', title: 'W', priority: 1, children: [], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-' + taskId,
+    };
+    const parent = {
+      id: parentId, chainId: 'ch_w_local', assignee: phase === 'w2' ? 'p' : 'd', status: 'done',
+      mode: phase === 'w2' ? 'openspec' : 'execute', parents: [], body: '', title: 'parent',
+      priority: 1, children: [taskId], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-' + parentId,
+    };
+    const publication = { publishForTask: vi.fn() };
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map<string, Record<string, unknown>>([[taskId, task], [parentId, parent]]),
+        chains: new Map([['ch_w_local', { id: 'ch_w_local', executionContractVersion: 2 }]]),
+        events: [],
+      }),
+    };
+    const ctx = {
+      tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) },
+      get: (name: string) => name === 'kanban' ? { contractPublicationService: () => publication } : undefined,
+    };
+    await installRoleTools(ctx as never, 'w', {
+      kanban: kanban as never, wiki: { baseUrl: '', write: vi.fn(), read: vi.fn() } as never,
+      taskId, kbMode: 'local',
+    });
+    expect(names).toContain('local_w_write');
+    expect(names).not.toContain('wiki_write');
+    expect(names).not.toContain('contract_publish');
+  });
+
   it('V2 remote W publishes through the bound content-only tool, not wiki_write', async () => {
     const names: string[] = [];
     const task = {

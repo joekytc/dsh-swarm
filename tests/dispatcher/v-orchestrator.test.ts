@@ -3761,6 +3761,145 @@ describe('v2 stage intent boundary', () => {
   });
 });
 
+describe('V06 parent delivery wait and competition', () => {
+  it('waits without a model turn or stall when a parent delivery is missing', async () => {
+    const contract = contractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'P delivery');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'No plan review needed' },
+      }, 1);
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'W2 delivery');
+      await persistV2Handoff(svc, store, w2.id, 'w', 'W2 delivered without required fields', {}, 2);
+      const agents = fakeV(svc, chain.id, 'capture-only');
+      const cursors = new Map<string, ChainOrchestration>([[chain.id, {
+        chainId: chain.id, phase: 'd', sessionId: null, waitingOn: 'task/completed', stallCount: 2,
+      }]]);
+      const orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), cursors, {} as unknown as WikiVaultClient);
+      try {
+        await orchestrator.wakeV(chain.id);
+        expect(agents.followup).not.toHaveBeenCalled();
+        expect(cursors.get(chain.id)).toMatchObject({ phase: 'd', stallCount: 0 });
+        expect(svc.snapshotSync().events.some(event => event.chainId === chain.id
+          && event.taskId === w2.id
+          && event.kind === 'task/commented' && String(event.payload['body'] ?? '').startsWith('[delivery-required]'))).toBe(true);
+      } finally {
+        orchestrator.dispose();
+      }
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not consume stall when a parent completion wins before the V turn', async () => {
+    const contract = contractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'P delivery');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'No plan review needed' },
+      }, 1);
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'W2 delivery');
+      await persistV2Handoff(svc, store, w2.id, 'w', 'W2 delivered', {
+        kb_url: 'https://kb.example/repo/plan', page_path: 'projects/repo/plan.md',
+      }, 2);
+      const agents = fakeV(svc, chain.id, 'capture-only');
+      const cursors = new Map<string, ChainOrchestration>([[chain.id, {
+        chainId: chain.id, phase: 'd', sessionId: null, waitingOn: 'task/completed', stallCount: 2,
+      }]]);
+      const orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), cursors, {} as unknown as WikiVaultClient);
+      const originalOpenRuntimeRound = svc.openRuntimeRound.bind(svc);
+      let competitorId = '';
+      const openRuntimeRound = vi.spyOn(svc, 'openRuntimeRound').mockImplementation(async target => {
+        const competitor = await seedV2ContextTask(svc, store, chain.id, {
+          title: 'Competing W2 delivery', assignee: 'w', mode: 'kb', parents: [p.id],
+        });
+        competitorId = competitor.id;
+        await persistV2Handoff(svc, store, competitor.id, 'w', 'Competing W2 finished without required fields', {}, 3);
+        return originalOpenRuntimeRound(target);
+      });
+      try {
+        await orchestrator.wakeV(chain.id);
+        expect(agents.followup).not.toHaveBeenCalled();
+        expect(cursors.get(chain.id)).toMatchObject({ phase: 'd', stallCount: 0 });
+        expect(svc.snapshotSync().events.some(event => event.chainId === chain.id
+          && event.taskId === competitorId
+          && event.kind === 'task/commented' && String(event.payload['body'] ?? '').startsWith('[delivery-required]'))).toBe(true);
+      } finally {
+        openRuntimeRound.mockRestore();
+        orchestrator.dispose();
+      }
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not consume stall when a parent completion lands during the V turn', async () => {
+    const contract = contractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'P delivery');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'No plan review needed' },
+      }, 1);
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'W2 delivery');
+      await persistV2Handoff(svc, store, w2.id, 'w', 'W2 delivered', {
+        kb_url: 'https://kb.example/repo/plan', page_path: 'projects/repo/plan.md',
+      }, 2);
+      let competitorId = '';
+      const events: Array<Record<string, unknown>> = [];
+      const followup = vi.fn();
+      const whenIdle = vi.fn(async () => {
+        const competitor = await seedV2ContextTask(svc, store, chain.id, {
+          title: 'Competing W2 delivery during V', assignee: 'w', mode: 'kb', parents: [p.id],
+        });
+        competitorId = competitor.id;
+        await persistV2Handoff(svc, store, competitor.id, 'w', 'Competing W2 completed during V turn', {}, 3);
+      });
+      const agent = { followup, whenIdle, session: { events } };
+      const agents = {
+        create: vi.fn(async (options: { setup?: (context: never) => void }) => {
+          options.setup?.(fakeVSetupCtx() as never);
+          return { agent };
+        }),
+        resume: vi.fn(async () => ({ agent })),
+      };
+      const cursors = new Map<string, ChainOrchestration>([[chain.id, {
+        chainId: chain.id, phase: 'd', sessionId: null, waitingOn: 'task/completed', stallCount: 2,
+      }]]);
+      const orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), cursors, {} as unknown as WikiVaultClient);
+      try {
+        await orchestrator.wakeV(chain.id);
+        expect(followup).toHaveBeenCalledTimes(1);
+        expect(cursors.get(chain.id)).toMatchObject({ phase: 'd', stallCount: 0 });
+        expect(svc.snapshotSync().events.some(event => event.chainId === chain.id
+          && event.taskId === competitorId
+          && event.kind === 'task/commented' && String(event.payload['body'] ?? '').startsWith('[delivery-required]'))).toBe(true);
+      } finally {
+        orchestrator.dispose();
+      }
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 /** 假 V agent：本轮 turn 以指定 reason 结束（不建卡），供配置错/瞬时错误分流验证。 */
 function fakeVTurnEnd(reason: Record<string, unknown>) {
   const events: Array<Record<string, unknown>> = [];

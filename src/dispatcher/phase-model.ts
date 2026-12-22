@@ -11,6 +11,7 @@ import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { validatePlanReviewResult } from '../domain/review-result-validation.js';
 import { acceptanceAppliesTo, humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
 import { currentReviewEvents, isTerminalReviewKind } from '../domain/runtime-review-conclusion-condition.js';
+import { isVoidReviewTask } from '../domain/runtime-execution.js';
 
 export type VPhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'summary';
 
@@ -418,7 +419,8 @@ function failedReviewAction(
       && candidate.assignee === role && candidate.mode === task.mode && candidate.parents.includes(linkedRework.id));
     return { kind: 'wait', taskId: followup?.id ?? linkedRework.id, reason: 'rework-cycle-already-recorded', cursor };
   }
-  if (countReviewReworks(state.board.events, chainId, role) > MAX_CONTRACT_REVIEW_REWORKS) {
+  if (!state.board.runtime.adoptedChains.has(chainId)
+    && countReviewReworks(state.board.events, chainId, role) > MAX_CONTRACT_REVIEW_REWORKS) {
     return { kind: 'coordinate', phase, reason: 'review-rework-limit-reached', cursor };
   }
   // The reason event stores only a result artifact ref. Without materializing its validated ReviewResult,
@@ -641,11 +643,6 @@ export function extractPtPassSuggestions(state: BoardState, chainId: string): Re
 
 /** 仅评审卡：archived 且从未处理过 verdict = 作废（void）。human 归档评审卡即作废，编排器视其不存在。
  *  非评审卡（p/d/w…）一律返回 false——避免误判"该阶段无卡"而重复建卡。 */
-const REVIEW_MODES: ReadonlyArray<string> = ['review-plan', 'review-impl'];
 export function isVoidReview(task: Task, events: ReadonlyArray<{ taskId: string | null; kind: string }>): boolean {
-  if (task.status !== 'archived') return false;
-  if (!REVIEW_MODES.includes(task.mode)) return false; // 非评审卡不判 void
-  return !events.some(
-    (e) => e.taskId === task.id && (e.kind === 'review/passed' || e.kind === 'review/failed' || e.kind === 'review/gave-up'),
-  );
+  return isVoidReviewTask(task, events);
 }

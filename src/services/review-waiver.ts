@@ -1,5 +1,7 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { Actor } from '../domain/permissions.js';
+import { runtimeControlFor } from './runtime-control.js';
+import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 
 export interface WaiverAgents {
   get(id: string): { cancel(reason: string): void | Promise<void> } | undefined;
@@ -13,8 +15,14 @@ export async function waiveReviewAndCancel(
   reason: string,
   actor: Actor,
   agents?: WaiverAgents,
+  host?: RuntimeQuiescenceHost,
 ) {
-  const event = await service.waiveReview(reviewTaskId, targetTaskId, reason, actor);
+  // The waiver is committed by the runtime control service: when the phase
+  // still carries the rework-limit gate of the waived lineage, the release
+  // needs the Host quiescence proof and opens the fresh round atomically.
+  const event = await runtimeControlFor(service).waiveReviewWithGateRelease(
+    { reviewTaskId, targetTaskId, reason, actor }, host,
+  );
   const ids = [event.payload['reworkTaskId'], event.payload['followupReviewTaskId']]
     .filter((id): id is string => typeof id === 'string');
   const results = await Promise.all(ids.map(async (taskId) => {

@@ -640,6 +640,28 @@ describe('contract tools', () => {
     }
   });
 
+  it.each([
+    ['v', []],
+    ['p', []],
+    ['pt', []],
+    ['w', []],
+    ['d', ['kanban_get_execution_contract', 'kanban_capture_tdd_red', 'kanban_request_tdd_revision', 'kanban_verify']],
+    ['dt', ['kanban_get_execution_contract', 'kanban_dt_recheck']],
+  ] as const)('keeps the V12 six-role contract-tool surface exact for %s', (role, allowed) => {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    new ToolRuntime(root);
+    const provider = Object.assign(Object.create(KanbanProvider.prototype), { service: {} as never }) as KanbanProvider;
+    provider.installContractToolsForAgent(role, root, 'task-surface', () => ({ actor: role, boundTaskId: 'task-surface' }));
+    const agent = makeAgent('task-surface') as unknown as never;
+    const all = ['kanban_get_execution_contract', 'kanban_capture_tdd_red', 'kanban_dt_recheck', 'kanban_request_tdd_revision', 'kanban_verify'];
+    for (const name of all) {
+      const tool = root.tools.get(name, agent);
+      if ((allowed as readonly string[]).includes(name)) expect(tool, role + ' should expose ' + name).toBeDefined();
+      else expect(tool, role + ' must not expose ' + name).toBeUndefined();
+    }
+  });
+
   it('constructs a v2 production execution entry from the same persisted task and session', async () => {
     const ctx = new Context();
     const dir = mkdtempSync(join(tmpdir(), 'contract-tool-provider-'));

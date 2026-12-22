@@ -22,7 +22,7 @@ async function chainFixture(options: { adopted: boolean; executing?: boolean; ve
   });
   if (options.adopted) {
     await store.append({ chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at,
-      payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY } });
+      payload: { version: 1, policySnapshot: { ...DEFAULT_RUNTIME_POLICY, blockedDispositionVersion: 1 } } });
   }
   if (options.executing !== false) {
     await store.append({ chainId, taskId: null, kind: 'chain/executing', author: 'system', at, payload: {} });
@@ -63,9 +63,9 @@ describe('shared runtime view', () => {
 
   it('offers only the implemented continue disposition on a V2 blocked card', async () => {
     const { service, taskId } = await chainFixture({ adopted: true });
+    await service.blockTask(taskId, 'runner-interrupted: offline', 'system');
     const state = await service.snapshot();
-    const blocked = { ...state.tasks.get(taskId)!, status: 'blocked' as const };
-    const view = buildRuntimeView({ ...state, tasks: new Map(state.tasks).set(taskId, blocked) }, blocked);
+    const view = buildRuntimeView(state, state.tasks.get(taskId)!);
 
     expect(view.lifecycle).toBe('blocked');
     expect(view.actions).toHaveLength(1);
@@ -74,6 +74,49 @@ describe('shared runtime view', () => {
       reasonRequired: true,
       dispositions: ['continue'],
     });
+  });
+
+  it.each([
+    ['workspace-unknown: missing', false],
+    ['target-repo-path-unresolved: missing', false],
+    ['session-identity-unknown: conflict', false],
+    ['stale-reclaim: missing owner', false],
+    ['model-unavailable: offline', true],
+    ['gave_up: retry budget', true],
+  ] as const)('exposes a disposition only for a matching recovery adapter: %s', async (reason, eligible) => {
+    const { service, taskId } = await chainFixture({ adopted: true });
+    await service.blockTask(taskId, reason, 'system');
+    const state = await service.snapshot();
+    const view = buildRuntimeView(state, state.tasks.get(taskId)!);
+    expect(view.actions.some(action => action.kind === 'disposition')).toBe(eligible);
+  });
+
+  it('does not expose a limit continuation when no current quality window can be granted', async () => {
+    const { service, chainId, taskId } = await chainFixture({ adopted: true });
+    const state = await service.snapshot();
+    const task = state.tasks.get(taskId)!;
+    const chain = state.chains.get(chainId)!;
+    const target = { kind: 'task' as const, chainId, taskId };
+    const stop = {
+      id: 'green-without-contract', identity: null, target, code: 'green-limit' as const,
+      category: 'real-quality-failure' as const, source: 'gate' as const, confidence: 'verified' as const,
+      detail: 'contract true-green failure budget exhausted', evidenceRefs: ['quality-obligation:obligation-a'],
+    };
+    const interrupted = {
+      ...state,
+      tasks: new Map(state.tasks).set(taskId, { ...task, status: 'interrupted' as const }),
+      runtime: {
+        ...state.runtime,
+        currentByTarget: new Map(state.runtime.currentByTarget).set(JSON.stringify(['task', chainId, taskId]), {
+          target, roundId: 'round', attemptId: 'attempt', interruptionId: stop.id,
+        }),
+        interruptions: new Map(state.runtime.interruptions).set(stop.id, stop),
+      },
+    };
+    expect(chain.executionContractVersion).toBe(2);
+    const view = buildRuntimeView(interrupted, interrupted.tasks.get(taskId)!);
+    expect(view.lifecycle).toBe('interrupted');
+    expect(view.actions.some(action => action.kind === 'continue')).toBe(false);
   });
 
   it('replays a historical chain but refuses admission-less creation, writes and deletion', async () => {

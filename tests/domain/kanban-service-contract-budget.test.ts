@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest, type ContractEvent, type GreenFailureEntry, type RunAssessment, type RunOrigin, type RunRecord } from '../../src/domain/execution-contract.js';
@@ -254,6 +255,11 @@ async function contractServiceFixture(options: {
     run: runs.get(target.id)!, assessment: assessments.get(target.assessmentId)!, runtimeIdentity,
     dispose: f.dispose,
   };
+}
+
+function runtimeViewForTest(service: KanbanService, taskId: string) {
+  const state = service.snapshotSync();
+  return buildRuntimeView(state, state.tasks.get(taskId)!);
 }
 
 describe('KanbanService contract failure admission', () => {
@@ -528,6 +534,10 @@ describe('KanbanService contract failure admission', () => {
       const interruption = [...before.runtime.interruptions.values()][0]!;
       expect(interruption.code).toBe('green-limit');
 
+      expect(before.tasks.get(f.taskId)?.status).toBe('interrupted');
+      expect(runtimeViewForTest(f.service, f.taskId).actions).toContainEqual(expect.objectContaining({
+        kind: 'continue', interruptionId: interruption.id,
+      }));
       const result = await runtimeControlFor(f.service).continueFromBoard({
         requestId: 'quality-window-continue',
         target: { kind: 'task', chainId: f.chainId, taskId: f.taskId },

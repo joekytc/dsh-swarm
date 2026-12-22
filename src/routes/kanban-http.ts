@@ -789,8 +789,17 @@ export function registerKanbanHttp(
               if (!reviewTask) { json(res, 404, { error: 'unknown task: ' + t }); return; }
               const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
               if (!target) { json(res, 409, { error: 'review target not resolvable for ' + t }); return; }
+              const waiverHost: RuntimeQuiescenceHost = {
+                agents: ctx.get('agents') as RuntimeQuiescenceHost['agents'],
+                terminals: ctx.get('terminals') as RuntimeQuiescenceHost['terminals'],
+                jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
+                subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
+              };
               try {
-                const result = await waiveReviewAndCancel(provider.service, t, target.root.id, reason, 'human', ctx.get('agents') as WaiverAgents | undefined);
+                const result = await waiveReviewAndCancel(
+                  provider.service, t, target.root.id, reason, 'human',
+                  ctx.get('agents') as WaiverAgents | undefined, waiverHost,
+                );
                 json(res, 200, { ok: true, ...result });
                 return;
               } catch (err) {

@@ -1,4 +1,5 @@
 import type { KanbanService } from '../domain/kanban-service.js';
+import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 
 /** 心跳超时回收。
  *
@@ -15,15 +16,20 @@ export class Watchdog {
 
   private readonly kanban: KanbanService;
   private readonly cfg: { staleTimeoutSeconds: number; maxRetries: number };
+  private readonly agents?: unknown;
   constructor(
     kanban: KanbanService,
     cfg: { staleTimeoutSeconds: number; maxRetries: number },
-  ) { this.kanban = kanban; this.cfg = cfg; }
+    agents?: unknown,
+  ) { this.kanban = kanban; this.cfg = cfg; this.agents = agents; }
 
   async tick(now = Date.now()): Promise<void> {
     const state = await this.kanban.snapshot();
     for (const t of state.tasks.values()) {
-      if (t.status === 'running' && state.chains.get(t.chainId)?.executionContractVersion === 2) {
+      if (t.status !== 'running') continue;
+      const adoptedV2 = state.chains.get(t.chainId)?.executionContractVersion === 2
+        && state.runtime.adoptedChains.has(t.chainId);
+      if (adoptedV2) {
         // The reclaim baseline is the newest host-activity fact, not the last
         // heartbeat alone: a task that was re-claimed after its previous
         // attempt stopped beating is alive again, and measuring it against the
@@ -33,11 +39,33 @@ export class Watchdog {
           this.lastActivityAt(state, t.id),
         );
         const baseline = Number.isFinite(lastBeat) ? lastBeat : now;
-        if (now - baseline > this.cfg.staleTimeoutSeconds * 1000) {
-          await this.kanban.blockTask(t.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+        if (now - baseline <= this.cfg.staleTimeoutSeconds * 1000) continue;
+        const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
+        const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+        const attempt = current?.attemptId ? state.runtime.attempts.get(runtimeAttemptKey({
+          target, roundId: current.roundId, attemptId: current.attemptId, sessionId: t.resumeSessionId ?? t.sessionId,
+        })) : undefined;
+        const active = [...state.runtime.attempts.values()].find(value =>
+          runtimeTargetKey(value.identity.target) === runtimeTargetKey(target)
+          && value.identity.roundId === current?.roundId && value.identity.attemptId === current?.attemptId);
+        if (attempt && !active) continue;
+        if (active && active.identity.sessionId === (t.resumeSessionId ?? t.sessionId)) {
+          // The running attempt owns the Host agent. We cannot prove it is
+          // stale from the card heartbeat alone; leave the live owner to the
+          // normal completion path instead of replacing it with a block epoch.
+          try {
+            const agents = this.agents as { get?(id: string): unknown } | undefined;
+            if (typeof agents?.get === 'function' && agents.get(active.identity.sessionId)) continue;
+          } catch { /* an unreadable host registry stays recoverable only after an actual interruption */ }
         }
+        await this.kanban.blockTask(t.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+        continue;
       }
-      // failed 任务不在此处理：Dispatcher.tick 负责 attempts<maxRetries 重派 / attempts≥maxRetries 熔断
+      // A historical non-adopted card keeps its legacy failed/reclaim lifecycle;
+      // V2-only execution never dispatches it.
+      if (now - (t.heartbeats.at(-1) ?? now) > this.cfg.staleTimeoutSeconds * 1000) {
+        await this.kanban.blockTask(t.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+      }
     }
   }
 

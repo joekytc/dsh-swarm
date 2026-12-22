@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
-import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { deliveryAnchorInitialDigest, prepareDeliveryWorktree, unmodifiedInitialDeliveryFiles } from '../../src/services/delivery-worktree.js';
 import { resolveReworkDeliverySource } from '../../src/services/delivery-worktree.js';
 
 function git(cwd: string, ...args: string[]): string {
@@ -366,6 +366,14 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  it('distinguishes unchanged initial files from later external insertions', () => {
+    const initial = [{ path: 'preexisting.md', status: '??', sha256: 'a'.repeat(64) }];
+    expect(unmodifiedInitialDeliveryFiles(initial, new Map([['preexisting.md', 'a'.repeat(64)]])))
+      .toEqual(['preexisting.md']);
+    expect(unmodifiedInitialDeliveryFiles(initial, new Map([['preexisting.md', 'b'.repeat(64)]]))).toEqual([]);
+    expect(unmodifiedInitialDeliveryFiles(initial, new Map())).toEqual([]);
+  });
+
   it('accepts an untracked checklist copy in the delivery directory', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-untracked-')));
     try {
@@ -389,6 +397,10 @@ exec ${JSON.stringify(realGit)} "$@"
 
       expect(fields.worktreeDir).toBe(realpathSync(sourceDir));
       expect(fields.baseSha).toBe(sourceCommit);
+      expect(fields.initialFiles).toEqual([{
+        path: 'checklist.md', status: '??', sha256: createHash('sha256').update('checklist\n').digest('hex'),
+      }]);
+      expect(fields.initialStatusSha256).toBe(deliveryAnchorInitialDigest(fields.initialFiles));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -28,10 +28,12 @@ export interface RuntimeIdentity {
 export interface RuntimeControlReceipt {
     controlId: string;
     origin: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
-    action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime';
+    action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime' | 'release-waived-gate';
     ownerSessionId: string;
     messageId: string;
     rpcId?: string;
+    /** Idempotency key of the persisted continuation request. */
+    requestId?: string;
     target: RuntimeTarget;
     expectedInterruptionId: string;
     qualityScope: string[];
@@ -506,6 +508,8 @@ export declare function resolveReworkSources(state: Pick<BoardState, 'tasks' | '
     anchor: RuntimeDeliveryAnchor;
     commit: string;
 }>;
+/** Validate the approved repository/base binding of one persisted delivery anchor. */
+export declare function deliveryAnchorSourceIssue(state: Pick<BoardState, 'tasks' | 'runtime' | 'handoffs' | 'contracts'>, task: Task, anchor: RuntimeDeliveryAnchor): string | null;
 export declare function emptyRuntimeIndex(): RuntimeIndex;
 export declare function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire;
 export declare function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex;
@@ -534,6 +538,64 @@ export interface RuntimeAutoRecovery {
     autoCount: number;
 }
 /** Decide only from persisted runtime facts whether a system-managed interruption should continue itself. */
+export declare function hasTaskRuntimeHistory(state: BoardState, task: Task): boolean;
+export declare function canCheckEmptyRound(state: BoardState, task: Task, stop: RuntimeInterruption): boolean;
+/** A resumed orchestration round can hit a gate before any V turn launches an attempt.
+ *  It is safe to close only when this round has no attempt/launch, the round was
+ *  opened by a trusted continuation, and that continuation recorded Host quiescence. */
+export declare function canCheckEmptyOrchestrationRound(state: BoardState, target: RuntimeTarget, stop: RuntimeInterruption): boolean;
+export declare function runtimeOrchestrationPhaseOrder(phase: RuntimePhase): number;
+/** The latest orchestration round persisted for one chain. Phase advancement is a
+ *  durable round event, so every surface can agree on which stage still owns a gate. */
+export declare function latestRuntimeOrchestrationPhase(state: BoardState, chainId: string): RuntimePhase | null;
+export declare function runtimeOrchestrationTargetIsCurrent(state: BoardState, target: RuntimeTargetOrchestration): boolean;
+/** A persisted interruption can only be superseded after its attempt has settled. */
+export declare function runtimeCurrentAttemptSettledOrAbsent(state: BoardState, current: RuntimeCurrentTarget): boolean;
+export declare function activeRuntimeQualityContract(state: BoardState, chainId: string): {
+    policyRefKey: string;
+    planRefKey: string;
+    plan: NonNullable<ReturnType<NonNullable<BoardState['contracts']>['plans']['get']>>;
+} | null;
+/** The one contract-scoped window query for a review lineage. */
+export declare function currentRuntimeReworkQualityWindow(state: BoardState, chainId: string, role: 'pt' | 'dt', reviewRootId: string): RuntimeQualityWindow | undefined;
+export declare function runtimeReworkWindowUsage(state: BoardState, windowId: string, reviewRootId?: string): number;
+export declare function isVoidReviewTask(task: Pick<Task, 'id' | 'mode' | 'status'>, events: ReadonlyArray<{
+    taskId: string | null;
+    kind: string;
+}>): boolean;
+/** Derive the exact finite-window scope an interruption may grant on continuation. */
+export declare function runtimeQualityScopeForInterruption(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption | undefined): string[];
+export declare function runtimeContinuationWindowReady(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption): boolean;
+/** A completed latest review card may carry the current phase's rework gate. The
+ *  card stays immutable; this one projection owns both the UI action and the
+ *  archive guard. */
+export declare function runtimeTerminalReviewGate(state: BoardState, task: Task): {
+    target: RuntimeTargetOrchestration;
+    stop: RuntimeInterruption;
+} | null;
+/**
+ * The one phase gate a human review waiver may release.
+ *
+ * A waiver is a human disposition of one review lineage, not a budget grant.
+ * It may only release the rework-limit interruption that belongs to the very
+ * lineage and role the waiver names, and only once the interrupted attempt
+ * has settled. Any other interruption on that phase (a newer one, a
+ * different code, another lineage) is not the waiver's to touch.
+ */
+export declare function runtimeWaiverReleaseGate(state: BoardState, target: RuntimeTargetOrchestration, role: 'pt' | 'dt', reviewRootId: string): {
+    target: RuntimeTargetOrchestration;
+    interruption: RuntimeInterruption;
+} | null;
+/**
+ * The one Host-quiescence rule every continuation path shares.
+ *
+ * A new round may only open when the previous Host activity is proven gone:
+ * a live attempt must have settled, an unknown-confidence stop must be bound
+ * to that attempt's own Agent, and a round that never launched must prove it.
+ * The rule returns the reason a continuation must stay fail-closed, or null
+ * when the continuation may proceed.
+ */
+export declare function runtimeContinuationQuiescenceIssue(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption, quiescence: RuntimeBlockedDispositionQuiescence): string | null;
 export declare function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: number): RuntimeAutoRecovery | null;
 export declare function runtimeAttemptKey(identity: RuntimeIdentity): string;
 export declare function runtimeToolUseKey(identity: RuntimeIdentity, callId: string): string;

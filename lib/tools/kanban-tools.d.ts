@@ -1,4 +1,5 @@
 import { type WaiverAgents } from '../services/review-waiver.js';
+import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import { type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { KanbanService } from '../domain/kanban-service.js';
 import { type RoleContractRole, type RoleDeliveryContext } from '../domain/role-contract.js';
@@ -14,4 +15,4 @@ export declare function deliveryKeyNames(role: RoleContractRole, additionalRepos
     names: readonly string[];
     fallbackReason: string | null;
 };
-export declare function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras, publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>): ToolDefinition[];
+export declare function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras, publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>, getHost?: () => RuntimeQuiescenceHost | undefined): ToolDefinition[];

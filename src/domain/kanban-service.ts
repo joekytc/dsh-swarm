@@ -61,12 +61,14 @@ import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
-import { classifyBlockDiagnosis } from './block-recovery.js';
+import { classifyBlockDiagnosis, pendingRevision, recoveryAdapter } from './block-recovery.js';
 import {
   matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
 } from './runtime-author-release-condition.js';
 import {
+  activeRuntimeQualityContract,
   copyRuntimePolicy,
+  currentRuntimeReworkQualityWindow,
   deliveryAnchorsForTask,
   deliveryAnchorForRepo,
   deliveryAnchorSetIssue,
@@ -77,8 +79,15 @@ import {
   runtimeAttemptKey,
   runtimeBlockedDispositionActionDigest,
   runtimeBlockedDispositionQuiescenceDigest,
+  deliveryAnchorSourceIssue, hasTaskRuntimeHistory,
+  runtimeContinuationQuiescenceIssue,
+  runtimeOrchestrationTargetIsCurrent,
+  runtimeQualityScopeForInterruption as deriveRuntimeQualityScope,
+  runtimeReworkWindowUsage,
   runtimeTargetKey,
+  runtimeTerminalReviewGate,
   runtimeToolUseKey,
+  runtimeWaiverReleaseGate,
   validateRuntimeIdentity,
   validateRuntimeTarget,
   type RuntimeActivationContext,
@@ -205,46 +214,6 @@ function currentGreenQualityWindow(state: BoardState, chainId: string, obligatio
       && window.scope.obligationId === obligationId
       && window.policyRef === policyRef && window.planRef === planRef)
     .sort((left, right) => right.startingSeq - left.startingSeq)[0];
-}
-
-/** The finite rework window of one review lineage. The first review is not a rework, so the
- *  window is identified by the review root and the role that reviews it. */
-function currentReworkQualityWindow(
-  state: BoardState,
-  chainId: string,
-  role: 'pt' | 'dt',
-  reviewRootId: string,
-): RuntimeQualityWindow | undefined {
-  return [...state.runtime.qualityWindows.values()]
-    .filter(window => window.chainId === chainId && window.scope.kind === 'rework'
-      && window.scope.role === role && window.scope.reviewRootId === reviewRootId)
-    .sort((left, right) => right.startingSeq - left.startingSeq)[0];
-}
-
-/** How many rework cards this review lineage already produced. The first review does not
- *  count, so only real rework cards consume the lineage budget. */
-function countReworkCardsInLineage(state: BoardState, chainId: string, reviewRootId: string): number {
-  const lineage = new Set<string>([reviewRootId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const task of state.tasks.values()) {
-      if (task.chainId !== chainId || !task.reworkOfTaskId) continue;
-      if (lineage.has(task.id) || !lineage.has(task.reworkOfTaskId)) continue;
-      lineage.add(task.id);
-      changed = true;
-    }
-  }
-  // Only cards durably bound to this lineage's finite window consume the budget.
-  // An unbound orphan cannot claim budget after a partial batch and cannot be
-  // silently counted as spent.
-  let bound = 0;
-  for (const taskId of lineage) {
-    if (taskId === reviewRootId) continue;
-    const binding = state.runtime.reworkBindings.get(taskId);
-    if (binding?.reviewRootId === reviewRootId) bound += 1;
-  }
-  return bound;
 }
 
 function countGreenFailuresForWindow(
@@ -449,7 +418,7 @@ function withInitialGreenWindows(
     if (!plan || canonicalDigest(plan.ref) !== canonicalDigest(adoption.planRef)) {
       throw new Error('runtime quality window requires the adopted plan artifact');
     }
-    const policyRef = contractRefKey(adoption.expectedPolicyRef);
+    const policyRef = contractRefKey(plan.body.policyRef);
     const planRef = contractRefKey(adoption.planRef);
     const obligations = new Set(plan.body.items.filter(item => item.method === 'automated')
       .flatMap(item => item.obligationIds));
@@ -1181,7 +1150,8 @@ export class KanbanService {
   ): Promise<never> {
     // fields 里可能混着「字段名 + 括号说明」；落事件与 nextAction 只保留真实字段名，
     // 否则会拼出不存在的字段（2026-11-26 P 卡）。
-    const names = [...new Set(fields.map(deliveryFieldName))];
+    // Gate paths include opaque plan IDs, not metadata key descriptions.
+    const names = [...new Set(nextAction ? fields : fields.map(deliveryFieldName))];
     const priorRejections = this.state.events.filter(event =>
       event.taskId === task.id && event.kind === 'task/completion-rejected').length;
     const resolvedNextAction = nextAction ?? completionAction(code, names);
@@ -1325,7 +1295,13 @@ export class KanbanService {
     // implicit legacy path keeps its historical classification until each
     // write site is migrated with its own signed fact.
     if (signedFact) assertRealBlock(signedFact);
-    const fact = signedFact ?? blockFailureFact(reason, author);
+    const inferred = signedFact ?? blockFailureFact(reason, author);
+    // A legacy or manual blocked event is itself the effective block outcome.
+    // Normalize only that fallback so persisted disposition cannot contradict
+    // the event kind; signed V2 facts still must derive through dispositionOf.
+    const fact: FailureFact = signedFact ?? (inferred.disposition === 'blocked'
+      ? inferred
+      : { ...inferred, disposition: 'blocked' });
     const policy = this.state.runtime.adoptedChains.get(task.chainId);
     let blockEpoch: RuntimeBlockEpoch | undefined;
     if (policy?.blockedDispositionVersion === 1) {
@@ -1346,6 +1322,7 @@ export class KanbanService {
         ...(blockEpoch ? { blockEpoch } : {}),
         ...(extra?.rejectedHandoff ? { rejectedHandoff: extra.rejectedHandoff } : {}),
         ...this.blockDiagnosis(task.id, reason),
+        ...(fact.code === 'revision-approval-required' ? { category: 'plan-revision-required', owner: fact.owner } : {}),
         // The block records the failure fact with its source and confidence.
         // A role that blocked its own card never presents itself as a
         // machine-proven fact.
@@ -2476,7 +2453,9 @@ export class KanbanService {
         chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/interrupted',
         payload: { ...interruption }, author: 'system', at: Date.now(),
       });
-    } else events.push(this.blockedEvent(currentTask, detail));
+    } else events.push(this.blockedEvent(currentTask, detail, 'system',
+      signedFailureFact('real-quality-failure', 'green-failure-budget-exhausted', detail,
+        'Review the exhausted verification budget and decide whether to grant a finite window or adjust scope.')));
     return { admissions: results, events };
   }
 
@@ -3183,11 +3162,8 @@ export class KanbanService {
             throw new Error('contract-v2 revision disposition has no exact Host quiescence proof');
           }
         } else {
-          const priorAttempts = [...state.runtime.attempts.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
-          const priorLaunches = [...state.runtime.launches.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
-          const hasSessionReceipt = state.events.some(event => event.taskId === task.id && event.kind === 'task/session-created');
           if (control.quiescence.kind !== 'never-launched' || control.quiescence.sessionId !== task.sessionId
-            || priorAttempts.length > 0 || priorLaunches.length > 0 || hasSessionReceipt || current?.attemptId) {
+            || hasTaskRuntimeHistory(state, task)) {
             throw new Error('contract-v2 revision disposition cannot prove the D task never launched');
           }
         }
@@ -3312,34 +3288,57 @@ export class KanbanService {
       }
       return prior;
     }
-    await this.emitBatch([
-      storedContractEvent({
-        type: 'contract/revision-requested',
-        chainId: t.chainId,
-        taskId: t.id,
-        candidate: input.candidate,
-        oldRefs: { policyRef: active.policyRef, planRef: active.planRef },
-        codeDigest: input.candidate.codeDigest,
-      }, t.id),
-      storedContractEvent({
-        type: 'contract/recovery-checkpoint',
-        chainId: t.chainId,
-        checkpoint: {
-          requestId: `revision:${input.candidate.id}`,
+    let stored = input.candidate;
+    await this.emitBatch(state => {
+      const currentTask = state.tasks.get(t.id);
+      const currentActive = state.contracts?.active.get(t.chainId);
+      if (!currentTask || currentTask.chainId !== t.chainId || !currentActive?.planRef
+        || canonicalDigest(currentActive) !== canonicalDigest(active)) {
+        throw new Error('contract-v2 revision candidate does not bind the current active contract');
+      }
+      const priorCandidate = state.contracts?.revisionCandidates.get(input.candidate.id);
+      if (priorCandidate) {
+        if (canonicalDigest(priorCandidate) !== canonicalDigest(input.candidate)) {
+          throw new Error('contract-v2 revision candidate id is already bound to different content');
+        }
+        stored = priorCandidate;
+        return null;
+      }
+      const pending = pendingRevision(state, currentTask);
+      if (pending) throw new Error(`A pending revision (${pending}) already exists. Resolve it through Ask Me in the owning session before requesting another.`);
+      return [
+        storedContractEvent({
+          type: 'contract/revision-requested',
+          chainId: t.chainId,
           taskId: t.id,
-          step: 'requested',
-          candidateRef: input.candidate.ref,
-          errorRef: null,
+          candidate: input.candidate,
+          oldRefs: { policyRef: currentActive.policyRef, planRef: currentActive.planRef },
+          codeDigest: input.candidate.codeDigest,
+        }, t.id),
+        storedContractEvent({
+          type: 'contract/recovery-checkpoint',
+          chainId: t.chainId,
+          checkpoint: {
+            requestId: `revision:${input.candidate.id}`,
+            taskId: t.id,
+            step: 'requested',
+            candidateRef: input.candidate.ref,
+            errorRef: null,
+          },
+        }, t.id),
+        this.blockedEvent(currentTask, input.reason, actor, {
+          ...signedFailureFact('permission-denied', 'revision-approval-required', input.reason,
+            `Review candidate ${input.candidate.id} in the owning session using Ask Me before resuming D.`),
+          supplyAt: 'owning session / Ask Me',
+        }),
+        {
+          chainId: t.chainId, taskId: t.id, kind: 'task/commented',
+          payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for the owning top-level session to open Ask Me. No approval has been recorded.` },
+          author: 'system', at: Date.now(),
         },
-      }, t.id),
-      this.blockedEvent(t, input.reason, actor),
-      {
-        chainId: t.chainId, taskId: t.id, kind: 'task/commented',
-        payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for the owning top-level session to open Ask Me. No approval has been recorded.` },
-        author: 'system', at: Date.now(),
-      },
-    ]);
-    return input.candidate;
+      ];
+    });
+    return stored;
   }
 
   /**
@@ -4613,21 +4612,8 @@ export class KanbanService {
       if (task.reworkOfTaskId !== anchor.sourceTaskId) {
         throw new Error('delivery worktree anchor source delivery does not match the rework task');
       }
-      const active = state.contracts?.active.get(task.chainId);
-      const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
-      const approvedBindings = policy ? approvedRepoBindings(policy.body) : [];
-      if (anchor.sourceTaskId && approvedBindings.length > 1) {
-        resolveReworkSources(state, task.chainId, anchor.sourceTaskId, approvedBindings, anchor);
-      } else if (anchor.sourceTaskId) {
-        const source = state.tasks.get(anchor.sourceTaskId);
-        const metadata = source ? state.handoffs.get(source.id)?.metadata : undefined;
-        if (!source || source.chainId !== task.chainId || source.assignee !== 'd' || source.mode !== 'execute'
-          || source.status !== 'done' || metadata?.['commit_hash'] !== anchor.baseSha) {
-          throw new Error('rework delivery worktree anchor must start from the completed source D commit');
-        }
-      } else if (!matchesApprovedRepoBaseline(policy?.body, anchor.repoDir, anchor.baseSha)) {
-        throw new Error('initial delivery worktree anchor must use the approved repository baseline; bind repoDir and baseSha from the same approved policy binding, then retry');
-      }
+      const sourceIssue = deliveryAnchorSourceIssue(state, task, anchor);
+      if (sourceIssue) throw new Error(sourceIssue);
       return [{
         chainId: task.chainId,
         taskId: task.id,
@@ -4989,31 +4975,13 @@ export class KanbanService {
     });
   }
 
-  /** Derive quality scope only from a persisted GREEN-limit interruption and current approved plan. */
+  /** Derive the exact finite-window scope a persisted limit interruption may grant. */
   runtimeQualityScopeForInterruption(targetInput: RuntimeTarget, interruptionId: string): string[] {
     const target = validateRuntimeTarget(targetInput);
     const state = this.snapshotSync();
     const interruption = state.runtime.interruptions.get(interruptionId);
-    if (!interruption || interruption.code !== 'green-limit'
-      || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)
-      || target.kind !== 'task') return [];
-    const task = state.tasks.get(target.taskId);
-    const contracts = state.contracts;
-    const active = contracts?.active.get(target.chainId);
-    const planRef = active?.planRef;
-    const plan = planRef ? contracts?.plans.get(`${planRef.id}:${planRef.revision}`) : undefined;
-    if (!task || task.assignee !== 'd' || task.mode !== 'execute' || !planRef || !plan
-      || canonicalDigest(plan.ref) !== canonicalDigest(planRef)) return [];
-    const obligations = new Set(plan.body.items.filter(item => item.method === 'automated')
-      .flatMap(item => item.obligationIds));
-    const evidenceScope = new Set(interruption.evidenceRefs
-      .filter(ref => ref.startsWith('quality-obligation:'))
-      .map(ref => ref.slice('quality-obligation:'.length)));
-    return [...evidenceScope].filter(obligationId => {
-      const limit = contracts!.budgetLimits.get(`${target.chainId}:${obligationId}`);
-      return obligations.has(obligationId) && Number.isSafeInteger(limit) && limit! > 0
-        && countTrueGreenFailures([...contracts!.failureLedger.values()], target.chainId, obligationId) >= limit!;
-    }).sort();
+    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) return [];
+    return deriveRuntimeQualityScope(state, target, interruption);
   }
 
   /** Persist a verified blocker and settle its reserved/active runtime attempt atomically. */
@@ -5133,37 +5101,89 @@ export class KanbanService {
 
   /** Record the rework-budget exhaustion of one review lineage on the live V2 attempt.
    *  The lineage keeps its history; only the current attempt is interrupted so a trusted
-   *  continuation can grant the next finite window. */
+   *  continuation can grant the next finite window. Selection and write share one
+   *  serialized batch so a concurrent identity rebind cannot orphan the interruption. */
   async interruptReworkLimit(input: {
     chainId: string;
-    taskId: string;
     role: 'pt' | 'dt';
     reviewRootId: string;
     detail: string;
   }): Promise<void> {
-    const target = { kind: 'task' as const, chainId: input.chainId, taskId: input.taskId };
-    const state = this.snapshotSync();
-    if (!state.runtime.adoptedChains.has(input.chainId)) return;
-    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
-    const identity = current?.attemptId
-      ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-        && attempt.identity.roundId === current.roundId
-        && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-      : undefined;
-    const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-    if (!identity || !attempt || attempt.status !== 'active' || current?.interruptionId) {
-      // A previous successful interruption is an idempotent recovery state, not an error.
+    const target: RuntimeTargetOrchestration = { kind: 'orchestration', chainId: input.chainId, phase: input.role };
+    const targetKey = runtimeTargetKey(target);
+    const evidenceRefs = [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`];
+    await this.emitBatch(state => {
+      if (!state.runtime.adoptedChains.has(input.chainId)) return null;
+      const current = state.runtime.currentByTarget.get(targetKey);
       if (current?.interruptionId) {
         const prior = state.runtime.interruptions.get(current.interruptionId);
-        if (prior?.code === 'rework-limit' && prior.category === 'real-quality-failure') return;
+        if (prior?.code === 'rework-limit' && prior.category === 'real-quality-failure'
+          && prior.target.kind === 'orchestration'
+          && runtimeTargetKey(prior.target) === targetKey
+          && evidenceRefs.every(ref => prior.evidenceRefs.includes(ref))) return null;
+        throw new Error('rework-limit: the current V2 orchestration attempt already has a different interruption');
       }
-      throw new Error('rework-limit: the current V2 runtime attempt is unavailable; refusing to claim a terminal review disposition');
-    }
-    await this.interruptRuntime(identity, {
-      id: randomUUID(), identity, target, code: 'rework-limit', category: 'real-quality-failure',
-      source: 'gate', confidence: 'verified',
-      detail: input.detail,
-      evidenceRefs: [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`],
+      const attempt = current?.attemptId
+        ? [...state.runtime.attempts.values()].find(candidate =>
+          candidate.identity.attemptId === current.attemptId
+          && candidate.identity.roundId === current.roundId
+          && runtimeTargetKey(candidate.identity.target) === targetKey)
+        : undefined;
+      const identity = attempt?.identity;
+      if (identity && attempt?.status === 'active') {
+        const at = Date.now();
+        return [
+          {
+            chainId: input.chainId, taskId: null, kind: 'runtime/attempt-ended',
+            payload: {
+              identity, outcome: 'failure',
+              failure: { code: 'rework-limit', category: 'real-quality-failure', detail: input.detail },
+              evidenceRefs,
+            },
+            author: 'system', at,
+          },
+          {
+            chainId: input.chainId, taskId: null, kind: 'runtime/interrupted',
+            payload: {
+              id: randomUUID(), identity, target, code: 'rework-limit', category: 'real-quality-failure',
+              source: 'gate', confidence: 'verified', detail: input.detail, evidenceRefs,
+            },
+            author: 'system', at,
+          },
+        ];
+      }
+      // After a trusted rework-window continuation, V can create the next rework
+      // cycle directly without starting a fresh model turn in the resumed round.
+      // A second exhaustion is still a real gate on that resumed round, so record
+      // it without fabricating an attempt; continuation re-verifies Host quiescence.
+      const currentRound = current ? state.runtime.rounds.get(current.roundId) : undefined;
+      const roundHasAttempt = current
+        ? [...state.runtime.attempts.values()].some(value =>
+          runtimeTargetKey(value.identity.target) === targetKey
+          && value.identity.roundId === current.roundId)
+        : true;
+      const roundHasLaunch = current
+        ? [...state.runtime.launches.values()].some(value =>
+          runtimeTargetKey(value.identity.target) === targetKey
+          && value.identity.roundId === current.roundId)
+        : true;
+      const openedByTrustedContinue = current
+        ? [...state.runtime.continueReceipts.values()].some(receipt =>
+          receipt.roundId === current.roundId && runtimeTargetKey(receipt.target) === targetKey
+          && receipt.quiescence !== undefined)
+        : false;
+      if (current && current.attemptId === null && currentRound
+        && !roundHasAttempt && !roundHasLaunch && openedByTrustedContinue) {
+        return [{
+          chainId: input.chainId, taskId: null, kind: 'runtime/interrupted',
+          payload: {
+            id: randomUUID(), identity: null, target, code: 'rework-limit', category: 'real-quality-failure',
+            source: 'gate', confidence: 'verified', detail: input.detail, evidenceRefs,
+          },
+          author: 'system', at: Date.now(),
+        }];
+      }
+      throw new Error('rework-limit: the active V2 orchestration attempt is unavailable; refusing to claim a terminal review disposition');
     });
   }
 
@@ -5229,6 +5249,10 @@ export class KanbanService {
         result = { ok: false, code: 'unavailable', detail: `chain is ${chain.status}; runtime continuation is unavailable` };
         return null;
       }
+      if (target.kind === 'orchestration' && !runtimeOrchestrationTargetIsCurrent(state, target)) {
+        result = { ok: false, code: 'stale-interruption', detail: 'the requested orchestration stage is no longer current' };
+        return null;
+      }
       const request = state.runtime.continueReceipts.get(input.requestId);
       if (request) {
         if (runtimeTargetKey(request.target) !== runtimeTargetKey(target)
@@ -5286,22 +5310,10 @@ export class KanbanService {
         result = { ok: false, code: 'permission-denied', detail: 'quality continuation scope does not match the persisted exhausted GREEN obligations' };
         return null;
       }
-      if (interruption.confidence === 'unknown' && (
-        !interruption.identity
-        || authority.quiescence.kind !== 'host-agent'
-        || authority.quiescence.evidence.sessionId !== interruption.identity.sessionId
-        || authority.quiescence.evidence.agentId !== interruption.identity.sessionId
-        || authority.quiescence.evidence.liveDescendantAgentIds.length > 0
-      )) {
-        result = { ok: false, code: 'activity-unknown', detail: 'runtime activity could not be verified; continuation is held fail-closed' };
+      const quiescenceIssue = runtimeContinuationQuiescenceIssue(state, target, interruption, authority.quiescence);
+      if (quiescenceIssue) {
+        result = { ok: false, code: 'activity-unknown', detail: quiescenceIssue };
         return null;
-      }
-      if (interruption.identity) {
-        const attempt = state.runtime.attempts.get(runtimeAttemptKey(interruption.identity));
-        if (!attempt || attempt.status !== 'settled') {
-          result = { ok: false, code: 'activity-unknown', detail: 'the interrupted attempt has not settled' };
-          return null;
-        }
       }
       if (target.kind === 'task') {
         const task = state.tasks.get(target.taskId)!;
@@ -5346,35 +5358,40 @@ export class KanbanService {
       }];
       if (requestedQualityScope.length > 0) {
         const contracts = state.contracts;
-        const active = contracts?.active.get(target.chainId);
-        const policyRef = active?.policyRef;
-        const planRef = active?.planRef;
-        const plan = planRef ? contracts?.plans.get(`${planRef.id}:${planRef.revision}`) : undefined;
-        if (!contracts || !policyRef || !planRef || !plan
-          || canonicalDigest(plan.ref) !== canonicalDigest(planRef)) {
-          result = { ok: false, code: 'unavailable', detail: 'the current approved GREEN contract is unavailable for a quality window' };
+        const approved = activeRuntimeQualityContract(state, target.chainId);
+        if (!contracts || !approved) {
+          result = { ok: false, code: 'unavailable', detail: 'the current approved contract is unavailable for a quality window' };
           return null;
         }
-        const policyRefKey = `${policyRef.id}@${policyRef.revision}:${policyRef.digest}`;
-        const planRefKey = `${planRef.id}@${planRef.revision}:${planRef.digest}`;
-        const allowedObligations = new Set(plan.body.items.filter(item => item.method === 'automated')
-          .flatMap(item => item.obligationIds));
-        for (const obligationId of requestedQualityScope) {
-          if (!allowedObligations.has(obligationId)) {
-            result = { ok: false, code: 'permission-denied', detail: `obligation ${obligationId} is not in the current automated GREEN plan` };
+        const { plan, policyRefKey, planRefKey } = approved;
+        if (interruption.code === 'rework-limit') {
+          const rootRef = requestedQualityScope.find(ref => ref.startsWith('rework-root:'));
+          const roleRef = requestedQualityScope.find(ref => ref.startsWith('rework-role:'));
+          const reviewRootId = rootRef?.slice('rework-root:'.length);
+          const role = roleRef?.slice('rework-role:'.length);
+          const reworkTask = target.kind === 'task' ? state.tasks.get(target.taskId) : undefined;
+          const limit = role === 'pt' || role === 'dt' ? policySnapshot.maxReworksPerRole[role] : undefined;
+          const currentWindow = role === 'pt' || role === 'dt'
+            ? currentRuntimeReworkQualityWindow(state, target.chainId, role, reviewRootId ?? '') : undefined;
+          const used = currentWindow
+            ? runtimeReworkWindowUsage(state, currentWindow.id, reviewRootId) : 0;
+          const scopeMatchesTarget = role === 'pt' || role === 'dt'
+            ? target.kind === 'orchestration'
+              ? target.phase === role
+              : !!reworkTask && reworkTask.assignee === role
+                && reworkTask.mode === (role === 'pt' ? 'review-plan' : 'review-impl')
+            : false;
+          if (requestedQualityScope.length !== 2 || !reviewRootId || !scopeMatchesTarget
+            || !Number.isSafeInteger(limit) || limit! <= 0
+            || !currentWindow || used < currentWindow.limit) {
+            result = { ok: false, code: 'stale-interruption', detail: 'the rework window is no longer exhausted under the current contract' };
             return null;
           }
-          const limit = contracts.budgetLimits.get(`${target.chainId}:${obligationId}`);
-          if (!Number.isSafeInteger(limit) || limit! <= 0
-            || countTrueGreenFailures([...contracts.failureLedger.values()], target.chainId, obligationId) < limit!) {
-            result = { ok: false, code: 'stale-interruption', detail: `GREEN obligation ${obligationId} is no longer exhausted under the current contract` };
-            return null;
-          }
-          const id = `quality-extension:${canonicalDigest([authority.controlId, target.chainId, planRefKey, obligationId])}`;
-          if (state.runtime.qualityWindows.has(id)) throw new Error('quality extension id already exists without a matching continuation receipt');
+          const id = `rework-extension:${canonicalDigest([authority.controlId, target.chainId, planRefKey, role, reviewRootId])}`;
+          if (state.runtime.qualityWindows.has(id)) throw new Error('rework extension id already exists without a matching continuation receipt');
           const startingSeq = (state.events.at(-1)?.seq ?? -1) + events.length + 1;
           const window = {
-            id, chainId: target.chainId, scope: { kind: 'green' as const, obligationId },
+            id, chainId: target.chainId, scope: { kind: 'rework' as const, role, reviewRootId },
             grantRef: authority.controlId, policyRef: policyRefKey, planRef: planRefKey,
             limit: limit!, startingSeq, createdByControlId: authority.controlId,
           };
@@ -5383,6 +5400,37 @@ export class KanbanService {
             payload: { window, controlRef: authority.controlId, expectedContractRefs: [policyRefKey, planRefKey] },
             author: 'system', at: Date.now(),
           });
+        } else if (interruption.code === 'green-limit') {
+          const allowedObligations = new Set(plan.body.items.filter(item => item.method === 'automated')
+            .flatMap(item => item.obligationIds));
+          for (const obligationId of requestedQualityScope) {
+            if (!allowedObligations.has(obligationId)) {
+              result = { ok: false, code: 'permission-denied', detail: `obligation ${obligationId} is not in the current automated GREEN plan` };
+              return null;
+            }
+            const limit = contracts.budgetLimits.get(`${target.chainId}:${obligationId}`);
+            if (!Number.isSafeInteger(limit) || limit! <= 0
+              || countTrueGreenFailures([...contracts.failureLedger.values()], target.chainId, obligationId) < limit!) {
+              result = { ok: false, code: 'stale-interruption', detail: `GREEN obligation ${obligationId} is no longer exhausted under the current contract` };
+              return null;
+            }
+            const id = `quality-extension:${canonicalDigest([authority.controlId, target.chainId, planRefKey, obligationId])}`;
+            if (state.runtime.qualityWindows.has(id)) throw new Error('quality extension id already exists without a matching continuation receipt');
+            const startingSeq = (state.events.at(-1)?.seq ?? -1) + events.length + 1;
+            const window = {
+              id, chainId: target.chainId, scope: { kind: 'green' as const, obligationId },
+              grantRef: authority.controlId, policyRef: policyRefKey, planRef: planRefKey,
+              limit: limit!, startingSeq, createdByControlId: authority.controlId,
+            };
+            events.push({
+              chainId: target.chainId, taskId, kind: 'runtime/quality-extension-granted',
+              payload: { window, controlRef: authority.controlId, expectedContractRefs: [policyRefKey, planRefKey] },
+              author: 'system', at: Date.now(),
+            });
+          }
+        } else {
+          result = { ok: false, code: 'stale-interruption', detail: 'this interruption has no quality-window extension path' };
+          return null;
         }
       }
       result = { ok: true, roundId, delivery: 'dispatch' };
@@ -5652,6 +5700,14 @@ export class KanbanService {
               actual: 'unavailable', fix: 'Repair the current review target before completing this review.', owner: 'system',
             });
           } else {
+            if (task.assignee === 'dt' && !opts.recordRejection && !errors.length) {
+              const issue = await this.verifyReviewInputs(task);
+              if (issue) errors.push({
+                layer: 'descriptor', path: 'contract.currentReviewTarget',
+                expected: 'the current verified delivery inputs', actual: issue.code,
+                fix: issue.nextAction, owner: issue.kind === 'correctable' ? task.assignee : 'system',
+              });
+            }
             const pending = pendingReviewIssue(task.assignee, metadata['review_evidence']);
             if (pending) errors.push(pending);
             errors.push(...validateV2RoleDelivery(task.assignee, metadata, context)
@@ -5981,7 +6037,10 @@ export class KanbanService {
           if (delivery.category === 'correctable') {
             await this.rejectCompletion(t, 'd-delivery-invalid', delivery.errors, reason);
           }
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', {
+            fact: signedFailureFact('runtime-assembly', 'd-delivery-context-unavailable', reason,
+              'Restore the active approved contract, plan, and policy, then retry this same D card.'),
+          });
           throw new Error(reason);
         }
       } else if (metadata['delegation'] !== undefined) {
@@ -6023,10 +6082,8 @@ export class KanbanService {
       const resolvedReviewContext = this.reviewContext(t, this.state);
       const effectiveReviewContext = resolvedReviewContext ?? resolveReviewDeliveryContext(this.state, t, t.assignee);
       if (t.assignee === 'pt' || t.assignee === 'dt') {
-        if (t.assignee === 'dt' && !this.reviewCompletionPreflight) {
-          throw new Error('contract-v2 needs-evidence: review-current-input-verification-unavailable — Restore the production review input verifier');
-        }
-        const providerPreflight = await this.reviewCompletionPreflight?.(t) ?? null;
+        const providerPreflight = t.assignee === 'dt'
+          ? await this.verifyReviewInputs(t) : await this.reviewCompletionPreflight?.(t);
         if (providerPreflight) {
           throw new Error(`contract-v2 ${providerPreflight.kind}: ${providerPreflight.code} — ${providerPreflight.nextAction}`);
         }
@@ -6117,17 +6174,6 @@ export class KanbanService {
           await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-gate-unavailable', reason) });
           throw new Error(reason);
         }
-      }
-      if (t.assignee === 'd') {
-        if (!gateV2Hook) {
-          const reason = 'contract-v2 gate unavailable: verified v2 gate integration is not wired';
-          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-gate-unavailable', reason) });
-          throw new Error(reason);
-        }
-        const worktreeDir = String((handoff.metadata ?? {})['worktree_dir'] ?? '');
-        const branch = String((handoff.metadata ?? {})['branch'] ?? '');
-        const commitHash = String((handoff.metadata ?? {})['commit_hash'] ?? '');
-        const active = this.state.contracts!.active.get(t.chainId)!;
         const tdd = (handoff.metadata ?? {})['tdd'];
         const items = tdd && typeof tdd === 'object' && Array.isArray((tdd as Record<string, unknown>)['items'])
           ? (tdd as { items: readonly Record<string, unknown>[] }).items : [];
@@ -6135,11 +6181,19 @@ export class KanbanService {
           Array.isArray(item['selectedFiles']) ? item['selectedFiles'].filter((value): value is string => typeof value === 'string') : []))];
         const result = await gateV2Hook(t, handoff, {
           protocol: 2, taskId: t.id, taskChainId: t.chainId, sessionId: t.sessionId,
-          policyRef: active.policyRef, planRef: active.planRef!,
+          policyRef: active.policyRef, planRef: active.planRef,
           worktreeDir, branch, commitHash, selectedFiles,
         });
         if ('ok' in result.outcome) {
           const reason = `contract-v2 ${result.outcome.kind}: ${result.outcome.code} — ${result.outcome.nextAction}`;
+          if (result.outcome.kind === 'correctable' && result.outcome.code === 'green-verification-required') {
+            const live = this.activeRuntimeAttempt(this.state, { kind: 'task', chainId: t.chainId, taskId: t.id });
+            if (!live || live.identity.sessionId !== t.sessionId || this.state.tasks.get(t.id)?.status !== 'running') {
+              throw new Error('Verification requires the current active D attempt. Reconcile the session before retrying.');
+            }
+            await this.rejectCompletion(t, result.outcome.code, result.outcome.paths, reason,
+              result.outcome.evidenceRefs, result.outcome.nextAction);
+          }
           if (result.outcome.kind === 'correctable') {
             await this.rejectCompletion(t, `contract-v2-${result.outcome.kind}`, result.outcome.paths, reason, result.outcome.evidenceRefs, result.outcome.nextAction);
           }
@@ -6213,7 +6267,10 @@ export class KanbanService {
             if (this.state.tasks.get(t.id)?.status === 'interrupted') throw new Error(reason);
             await this.rejectCompletion(t, 'contract-v2-true-failure', result.outcome.failures.map(value => value.obligationId), reason);
           }
-          if (!alreadyBlocked) await this.emit(this.blockedEvent(t, reason));
+          if (!alreadyBlocked) await this.blockTask(t.id, reason, 'system', {
+            fact: signedFailureFact('real-quality-failure', 'contract-v2-true-failure', reason,
+              'Fix the real failure, rerun affected verification, and resubmit this same task; budget exhaustion requires a human decision.'),
+          });
           throw new Error(reason);
         }
         // 一对一绑定的前提是 runRefs 本身无重复：先去重会把「同一个 GREEN run 被列两次」
@@ -6233,7 +6290,10 @@ export class KanbanService {
         if (!docsOnlyOutcome && (!result.run || runRefs.length === 0
           || !runRefs.includes(result.run.id))) {
           const reason = 'contract-v2 ready outcome lacks a persisted GREEN run set';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', {
+            fact: signedFailureFact('runtime-assembly', 'contract-v2-ready-run-set-missing', reason,
+              'Restore the controlled GREEN verification path, then retry kanban_complete on this same card.'),
+          });
           throw new Error(reason);
         }
         const latest = this.state.contracts?.active.get(t.chainId);
@@ -6241,7 +6301,10 @@ export class KanbanService {
           || canonicalDigest(latest.planRef) !== canonicalDigest(active.planRef)
           || runRefs.some(runRef => !this.state.contracts?.runs.has(runRef))) {
           const reason = 'contract-v2 active references or GREEN evidence changed before completion';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', {
+            fact: signedFailureFact('contract-evidence-missing', 'contract-v2-active-evidence-changed', reason,
+              'Refresh the active contract and current GREEN evidence, then retry kanban_complete on this same card.'),
+          });
           throw new Error(reason);
         }
         v2CompletionGuard = {
@@ -6257,7 +6320,10 @@ export class KanbanService {
         );
         if (!activePlan) {
           const reason = 'contract-v2 active plan record is unavailable';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', {
+            fact: signedFailureFact('runtime-assembly', 'contract-v2-active-plan-unavailable', reason,
+              'Restore the persisted active plan record, then retry kanban_complete on this same card.'),
+          });
           throw new Error(reason);
         }
         const automatedItemIds = new Set(
@@ -6405,9 +6471,16 @@ export class KanbanService {
           // was persisted. The blocked card keeps the rejected delivery so a
           // later blocked-disposition can re-run the same preflight against
           // exactly these facts instead of guessing.
-          await this.emit(this.blockedEvent(t, verdict.reason, 'system', undefined, {
-            rejectedHandoff: structuredClone(handoff),
-          }));
+          const checklistUnavailable = /^checklist lifecycle hook error:|^checklist baseline (?:unreadable|invalid)|^checklist commit diff unreadable/.test(verdict.reason);
+          if (checklistUnavailable) {
+            await this.blockTask(t.id, verdict.reason, 'system', {
+              fact: signedFailureFact('runtime-assembly', 'checklist-preflight-unavailable', verdict.reason,
+                'Restore checklist storage and Git read access, then retry kanban_complete on this same card.'),
+            });
+          } else {
+            await this.rejectCompletion(t, 'checklist-preflight-invalid', [],
+              verdict.reason + ' — correct the checklist or handoff fields and resubmit on this same card.');
+          }
           throw new Error(verdict.reason);
         } else if (verdict.validator) {
           await this.emit({ chainId: t.chainId, taskId, kind: 'task/checklist-validated', payload: { validator: verdict.validator }, author: 'system', at: Date.now() });
@@ -6606,8 +6679,27 @@ export class KanbanService {
           reason,
           'contract-v2 no-code evidence changed before completed',
           'contract-v2 current review target changed before completed',
-        ].includes(error.message)) {
-          await this.emit(this.blockedEvent(t, error.message));
+        ].includes(error.message) && this.snapshotSync().tasks.get(t.id)?.status === 'running') {
+          const message = error.message;
+          const code = message.includes('no-code')
+            ? 'contract-v2-no-code-evidence-changed'
+            : message.includes('review target')
+              ? 'contract-v2-current-review-target-changed'
+              : 'contract-v2-active-evidence-changed';
+          const fields = code === 'contract-v2-no-code-evidence-changed'
+            ? ['no_code_change']
+            : code === 'contract-v2-current-review-target-changed'
+              ? ['contract.currentReviewTarget']
+              : ['contract.currentRefs', 'greenRuns'];
+          return await this.rejectCompletion(
+            t, code, fields, 'contract-v2 correctable: ' + message,
+            guard.runRefs.map(runRef => 'run:' + runRef),
+            code === 'contract-v2-no-code-evidence-changed'
+              ? 'Refresh no_code_change evidence against the current commit and verified runs, then resubmit.'
+              : code === 'contract-v2-current-review-target-changed'
+                ? 'Refresh the review context and current review target, then run kanban_complete dryRun before resubmitting.'
+                : 'Refresh the active contract and current GREEN evidence, then run kanban_complete dryRun before resubmitting.',
+          );
         }
         throw error;
       }
@@ -6896,8 +6988,7 @@ export class KanbanService {
     // Legacy chains keep their historical write path: the new authority is
     // only wired into V2 adopted chains, and historical events are never
     // rewritten.
-    if (kind === 'task/blocked'
-      || (kind === 'runtime/interrupted' && !this.state.runtime.adoptedChains.has(t.chainId))) {
+    if (kind === 'task/blocked') {
       await this.emit(this.blockedEvent(t, reason, actor, fact));
     } else if (kind === 'task/completion-rejected') {
       await this.emit({
@@ -6909,6 +7000,8 @@ export class KanbanService {
         },
         author: actor, at: Date.now(),
       });
+    } else if (!this.state.runtime.adoptedChains.has(t.chainId)) {
+      await this.emit(this.blockedEvent(t, reason, actor));
     } else {
       const target = { kind: 'task' as const, chainId: t.chainId, taskId };
       const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
@@ -6995,6 +7088,30 @@ export class KanbanService {
         failure = { ok: false, code: 'stale-block', detail: 'the task has a different current blocked epoch' };
         return null;
       }
+      if (pendingRevision(state, task)) {
+        failure = { ok: false, code: 'condition-unverified', detail: 'Pending revision requires Ask Me approval in the owning session.' };
+        return null;
+      }
+      const permittedKind = recoveryAdapter(state, task, blockEvent);
+      const expectedConditionKind = permittedKind === 'runtime-environment-continue-requested'
+        ? 'runtime-environment-continue-requested'
+        : permittedKind === 'runtime-stale-reclaimed'
+          ? 'runtime-stale-reclaimed'
+          : permittedKind === 'runtime-checklist-recheck-resolved'
+            ? 'runtime-checklist-recheck-resolved'
+            : permittedKind === 'runtime-review-conclusion-void'
+              ? 'runtime-review-conclusion-void'
+              : permittedKind === 'runtime-budget-window-release'
+                ? 'runtime-budget-window-release'
+                : permittedKind === 'runtime-author-disposition-release'
+                  ? 'runtime-author-disposition-release'
+                  : permittedKind === 'ocr-preflight-available'
+                    ? 'ocr-preflight-available'
+                    : null;
+      if (!expectedConditionKind || authority.condition?.kind !== expectedConditionKind) {
+        failure = { ok: false, code: 'condition-unverified', detail: 'the blocked condition proof does not match the signed recovery adapter' };
+        return null;
+      }
       const conditionValid = authority.condition
         ? authority.condition.kind === 'ocr-preflight-available'
           ? matchesPersistedOcrCondition(state, task, blockEvent, authority.condition)
@@ -7039,11 +7156,8 @@ export class KanbanService {
           return null;
         }
       } else {
-        const priorAttempts = [...state.runtime.attempts.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
-        const priorLaunches = [...state.runtime.launches.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
-        const hasSessionReceipt = state.events.some(event => event.taskId === task.id && event.kind === 'task/session-created');
         if (authority.quiescence.kind !== 'never-launched' || authority.quiescence.sessionId !== task.sessionId
-          || priorAttempts.length !== 0 || priorLaunches.length !== 0 || hasSessionReceipt || current?.attemptId) {
+          || hasTaskRuntimeHistory(state, task)) {
           failure = { ok: false, code: 'activity-unknown', detail: 'absence of a runtime attempt does not prove that the Host never launched this task' };
           return null;
         }
@@ -7224,15 +7338,23 @@ export class KanbanService {
   }
 
   async archiveTask(taskId: string, actor: Actor): Promise<Task> {
-    const t = this.state.tasks.get(taskId);
-    if (!t) throw new Error('unknown task: ' + taskId);
-    if (!can('archive', actor, t)) throw new Error('permission denied');
-    // A blocked card has an explicit human disposition protocol. Archiving it
-    // through the generic path would silently bypass the replacement and audit.
-    if (t.status === 'blocked') {
-      throw new Error('a blocked task must be released through its disposition; choose abandon to archive and rebuild');
-    }
-    await this.emit({ chainId: t.chainId, taskId, kind: 'task/archived', payload: {}, author: actor, at: Date.now() });
+    const initial = this.state.tasks.get(taskId);
+    if (!initial) throw new Error('unknown task: ' + taskId);
+    if (!can('archive', actor, initial)) throw new Error('permission denied');
+    await this.emitBatch(state => {
+      const current = state.tasks.get(taskId);
+      if (!current) throw new Error('unknown task: ' + taskId);
+      if (!can('archive', actor, current)) throw new Error('permission denied');
+      // A blocked card has an explicit human disposition protocol. Archiving it
+      // through the generic path would silently bypass the replacement and audit.
+      if (current.status === 'blocked') {
+        throw new Error('a blocked task must be released through its disposition; choose abandon to archive and rebuild');
+      }
+      if (runtimeTerminalReviewGate(state, current)) {
+        throw new Error('review card carries the current rework-limit phase gate; continue that gate before archiving');
+      }
+      return [{ chainId: current.chainId, taskId, kind: 'task/archived', payload: {}, author: actor, at: Date.now() }];
+    });
     return this.state.tasks.get(taskId)!;
   }
 
@@ -7943,8 +8065,17 @@ export class KanbanService {
   }
 
   /** 人工评审豁免（2026-09-15 恢复能力）：仅 human；要求目标 reviewStatus ∈ {failed, gave-up}（防误豁免 passed/pending）。
-   *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。 */
-  async waiveReview(reviewTaskId: string, targetTaskId: string, reason: string, actor: Actor): Promise<KanbanEvent> {
+   *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。
+   *  当该评审阶段仍有 rework-limit 门禁时，豁免必须附带服务端验证的门禁释放凭证：
+   *  同一批次里为该阶段开一个新 round（保留已结算 attempt 的历史，不伪造 attempt），
+   *  释放只认这一条 lineage 的 rework-limit 中断，绝不顺带清掉同阶段的其它中断。 */
+  async waiveReview(
+    reviewTaskId: string,
+    targetTaskId: string,
+    reason: string,
+    actor: Actor,
+    authority?: RuntimeControlReceipt,
+  ): Promise<KanbanEvent> {
     if (!can('waive-review', actor, null)) throw new Error('permission denied: only human may waive review');
     const why = reason.trim();
     if (!why) throw new Error('reason required');
@@ -8020,7 +8151,10 @@ export class KanbanService {
         if (task.status === 'triage') throw new Error('waiveReview cannot close a triage task');
         if (!['todo', 'ready', 'failed', 'blocked', 'running'].includes(task.status)) return;
         if (task.status === 'running') {
-          batch.push(this.blockedEvent(task, 'waived-rework-closed'));
+          batch.push(this.blockedEvent(task, 'waived-rework-closed', 'system',
+            signedFailureFact('permission-denied', 'waived-rework-closed',
+              'review waived; rework closed by human disposition',
+              'No action: this rework card is archived in the same batch.')));
         }
         batch.push({ chainId: task.chainId, taskId: task.id, kind: 'task/archived', payload: {}, author: 'human', at: Date.now() });
       };
@@ -8032,10 +8166,90 @@ export class KanbanService {
       } else if (rework && rework.status === 'triage') {
         throw new Error('waiveReview cannot close a triage rework task');
       }
+      batch.push(...this.waiverGateReleaseEvents(state, reviewTask, targetTaskId, authority));
       return batch;
     });
     if (!events?.length) throw new Error('waiveReview batch was not committed');
     return events[0]!;
+  }
+
+  /**
+   * The runtime release a review waiver owns, as part of the same batch.
+   *
+   * The waiver is a human disposition of one review lineage and never grants a
+   * new quality window. Releasing the phase gate opens a fresh round so the
+   * next V turn can bind a new attempt; the settled attempt of the interrupted
+   * round stays in the audit history and is never rewritten.
+   */
+  private waiverGateReleaseEvents(
+    state: BoardState,
+    reviewTask: Task,
+    reviewRootId: string,
+    authority?: RuntimeControlReceipt,
+  ): Omit<KanbanEvent, 'seq'>[] {
+    const phase = reviewTask.assignee === 'pt' && reviewTask.mode === 'review-plan' ? 'pt'
+      : reviewTask.assignee === 'dt' && reviewTask.mode === 'review-impl' ? 'dt'
+        : null;
+    const target: RuntimeTargetOrchestration | null = phase
+      ? { kind: 'orchestration', chainId: reviewTask.chainId, phase }
+      : null;
+    const gate = target ? runtimeWaiverReleaseGate(state, target, phase!, reviewRootId) : null;
+    if (!gate) {
+      // A stale authority must never be silently dropped: the gate it named is
+      // not the one the waiver would release.
+      if (authority) {
+        throw new Error('waiver release authority does not match the current phase gate; '
+          + 're-read the board and retry the waiver against the current gate');
+      }
+      return [];
+    }
+    if (!authority || !this.runtimeControlVerifier?.(authority)) {
+      throw new Error('waiver release requires a verified runtime gate authority');
+    }
+    if (authority.action !== 'release-waived-gate'
+      || runtimeTargetKey(authority.target) !== runtimeTargetKey(gate.target)
+      || authority.expectedInterruptionId !== gate.interruption.id
+      || authority.qualityScope.length > 0
+      || !authority.quiescence) {
+      throw new Error('waiver release authority does not match the current phase gate; '
+        + 're-read the board and retry the waiver against the current gate');
+    }
+    const quiescenceIssue = runtimeContinuationQuiescenceIssue(state, gate.target, gate.interruption, authority.quiescence);
+    if (quiescenceIssue) throw new Error('waiver release is held fail-closed: ' + quiescenceIssue);
+    const policySnapshot = state.runtime.adoptedChains.get(reviewTask.chainId);
+    if (!policySnapshot) throw new Error('waiver release requires an adopted V2 chain');
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(gate.target));
+    if (!current) throw new Error('waiver release requires the current phase round');
+    const requestId = authority.requestId ?? authority.messageId;
+    const roundId = randomUUID();
+    const at = Date.now();
+    return [
+      {
+        chainId: reviewTask.chainId, taskId: null, kind: 'runtime/continue-requested',
+        payload: {
+          requestId,
+          target: gate.target,
+          expectedInterruptionId: gate.interruption.id,
+          controlRef: authority.controlId,
+          sourceKind: 'board',
+          qualityScope: [],
+          quiescence: authority.quiescence,
+        },
+        author: 'system', at,
+      },
+      {
+        chainId: reviewTask.chainId, taskId: null, kind: 'runtime/round-opened',
+        payload: {
+          target: gate.target,
+          roundId,
+          previousRoundId: current.roundId,
+          cause: 'continue',
+          controlRef: authority.controlId,
+          policySnapshot: copyRuntimePolicy(policySnapshot),
+        },
+        author: 'system', at,
+      },
+    ];
   }
 
   /** 评审失败返工卡创建（评审失败闭环）：原任务保持 done（不可变），新建返工卡继承 rework 字段。
@@ -8181,16 +8395,26 @@ export class KanbanService {
       // so the lineage budget cannot be spent twice by concurrent review completions.
       const role: 'pt' | 'dt' = input.followup.assignee;
       const policySnapshot = state.runtime.adoptedChains.get(rework.chainId)!;
+      const contract = activeRuntimeQualityContract(state, rework.chainId);
+      if (!contract) throw new Error('rework window requires the active approved plan');
       const limit = policySnapshot.maxReworksPerRole[role];
-      const used = countReworkCardsInLineage(state, rework.chainId, resolved.root.id);
-      if (used >= limit) throw new Error('rework-limit: review lineage ' + resolved.root.id + ' already used ' + used + ' reworks');
-      const windowId = `rework-initial:${canonicalDigest([rework.chainId, role, resolved.root.id])}`;
-      const policyRef = contractRefKey(active.policyRef);
-      const planRef = contractRefKey(active.planRef);
+      const existingWindow = currentRuntimeReworkQualityWindow(state, rework.chainId, role, resolved.root.id);
+      const initialWindowId = `rework-initial:${canonicalDigest([
+        rework.chainId, contract.policyRefKey, contract.planRefKey, role, resolved.root.id,
+      ])}`;
+      const windowId = existingWindow?.id ?? initialWindowId;
+      const effectiveLimit = existingWindow?.limit ?? limit;
+      const used = existingWindow
+        ? runtimeReworkWindowUsage(state, windowId, resolved.root.id) : 0;
+      if (used >= effectiveLimit) {
+        throw new Error('rework-limit: review lineage ' + resolved.root.id + ' already used ' + used + ' reworks');
+      }
+      const policyRef = contract.policyRefKey;
+      const planRef = contract.planRefKey;
       const lastSeq = state.events.at(-1)?.seq ?? -1;
-      // A lineage has one finite window for its entire budget. Later rework cards
-      // reuse that window in the same batch instead of creating duplicate grants.
-      if (!state.runtime.qualityWindows.has(windowId)) {
+      // Reuse the active finite window; a trusted continuation installs the next
+      // one only after the current lineage window is exhausted.
+      if (!existingWindow) {
         created.push({
           chainId: rework.chainId, taskId: null, kind: 'runtime/quality-extension-granted',
           payload: {

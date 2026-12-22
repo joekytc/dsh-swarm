@@ -19,6 +19,8 @@ import { runtimeControlFor } from "../../src/services/runtime-control.js";
 import type { RuntimeQuiescenceHost } from "../../src/services/runtime-host-quiescence.js";
 import { resolveRoleContractView } from "../../src/dispatcher/contract-view.js";
 import { renderRoleContract } from "../../src/dispatcher/contract-context.js";
+import { revisionRequestBlockEvent } from "../../src/domain/block-recovery.js";
+import { buildRuntimeView } from "../../src/dispatcher/runtime-view.js";
 
 const RISK_KEYS = [
   "security-data", "shared-contract", "state-concurrency",
@@ -112,6 +114,7 @@ async function v2Chain(
     ...(withRepoAttachment ? { body: `TARGET_REPO=${dir}` } : {}),
   }, "v");
   if (claimDelivery) await service.claimTask(d.id, "system");
+  else await service.openRuntimeRound({ kind: "task", chainId: chain.id, taskId: d.id });
   return { chain, plan, d, planBody, planRef, policyRef, policyBody, artifacts };
 }
 
@@ -119,6 +122,7 @@ function neverLaunchedHost(): RuntimeQuiescenceHost {
   return {
     agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
     terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+    jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' as const }) },
     subagents: { listDescendants: async () => [] },
   };
 }
@@ -276,6 +280,81 @@ describe("v2 D method revision request (T08 D-1)", () => {
     }
   });
 
+  it("commits only one pending revision when different candidates race inside the write transaction", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-concurrent-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const { d, artifacts, policyRef, planRef } = await v2Chain(service, dir);
+      const makeCandidate = async (id: string): Promise<RevisionCandidateRecord> => ({
+        id,
+        ref: { id, revision: 1, digest: canonicalDigest("candidate-" + id) },
+        artifact: await artifacts.putJson({ candidate: id }),
+        requestingTaskId: d.id, policyRef, planRef, codeDigest: "a".repeat(64),
+      });
+      const first = await makeCandidate("rev-race-a");
+      const second = await makeCandidate("rev-race-b");
+      const results = await Promise.allSettled([
+        service.requestRevision({ taskId: d.id, candidate: first, reason: "first method gap" }, "d"),
+        service.requestRevision({ taskId: d.id, candidate: second, reason: "second method gap" }, "d"),
+      ]);
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      expect(rejected).toHaveLength(1);
+      expect(String(rejected[0]!.reason)).toMatch(/pending revision/);
+      const state = service.snapshotSync();
+      expect(state.events.filter(event => event.kind === "contract/revision-requested" && event.taskId === d.id)).toHaveLength(1);
+      expect(state.events.filter(event => event.kind === "task/blocked" && event.taskId === d.id)).toHaveLength(1);
+      expect(state.events.filter(event => event.kind === "contract/recovery-checkpoint"
+        && (event.payload.checkpoint as { step?: string } | undefined)?.step === "requested")).toHaveLength(1);
+      expect(state.tasks.get(d.id)?.status).toBe("blocked");
+      expect([...state.contracts!.recoveries.values()].filter(value => value.step === "requested")
+        .filter(value => value.taskId === d.id)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("binds revision approval to the request block and keeps ordinary recovery closed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-block-binding-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const { d, artifacts, policyRef, planRef } = await v2Chain(service, dir);
+      const candidate: RevisionCandidateRecord = {
+        id: "rev-bound-block",
+        ref: { id: "rev-bound-block", revision: 1, digest: canonicalDigest("bound-block") },
+        artifact: await artifacts.putJson({ candidate: "bound-block" }),
+        requestingTaskId: d.id, policyRef, planRef, codeDigest: "a".repeat(64),
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "method cannot execute" }, "d");
+      const state = service.snapshotSync();
+      const requestBlock = revisionRequestBlockEvent(state, candidate.id);
+      const latestBlock = [...state.events].reverse().find(event => event.taskId === d.id && event.kind === "task/blocked");
+      expect(requestBlock).toBeDefined();
+      expect(requestBlock!.seq).toBe(latestBlock!.seq);
+      expect(requestBlock!.payload.failureFact).toMatchObject({
+        code: "revision-approval-required", disposition: "blocked", owner: "human-decision",
+      });
+      expect(buildRuntimeView(state, state.tasks.get(d.id)!).actions.some(action => action.kind === "disposition")).toBe(false);
+      const laterUnrelated = {
+        chainId: d.chainId, taskId: d.id, kind: "task/blocked" as const,
+        payload: { reason: "unrelated condition", failureFact: { disposition: "blocked" } }, author: "system" as const, at: Date.now(),
+      };
+      const changed = {
+        ...state,
+        events: [...state.events, { ...laterUnrelated, seq: state.events.at(-1)!.seq + 1 }],
+      };
+      expect(revisionRequestBlockEvent(changed, candidate.id)?.seq).toBe(requestBlock!.seq);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps new runtime revision blocks unchanged until verified recovery is available", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-revision-blocked-control-"));
     const service = new KanbanService(
@@ -330,7 +409,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody, policyBody } = await v2Chain(service, dir);
+      const { chain, d, artifacts, policyRef, planRef, planBody, policyBody } = await v2Chain(service, dir, undefined, false, false);
       const codeState = await persistDRun(service, dir, d.id, planBody, "request-approved", "run-approved", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "narrower method" });
       const candidate: RevisionCandidateRecord = {
@@ -373,6 +452,30 @@ describe("v2 D method revision request (T08 D-1)", () => {
         source: "userQuestions" as const,
         answeredAt: 10,
       };
+      const pending = service.snapshotSync();
+      const block = pending.events.findLast(event => event.taskId === d.id && event.kind === "task/blocked")!;
+      const other = { ...candidate, id: 'other-revision', ref: { ...candidate.ref, id: 'other-revision' } };
+      await expect(service.requestRevision({ taskId: d.id, candidate: other, reason: 'another change' }, 'd'))
+        .rejects.toThrow(/pending revision/);
+      expect(service.snapshotSync().events).toEqual(pending.events);
+      const ordinary = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+        requestId: "ordinary-continue", taskId: d.id,
+        expectedBlockEpochId: (block.payload.blockEpoch as { id: string }).id,
+        disposition: "continue", reason: "continue without amendment approval",
+      }, "board-peer", neverLaunchedHost());
+      expect(service.snapshotSync().contracts!.active.get(chain.id)?.planRef).toEqual(planRef);
+      expect(service.snapshotSync().contracts!.revisionApprovals.has(candidate.id)).toBe(false);
+      expect(ordinary).toMatchObject({ ok: false, code: "condition-unverified" });
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+      expect(service.snapshotSync().events).toEqual(pending.events);
+      expect(block.payload.failureFact).toMatchObject({ disposition: "blocked", owner: "human-decision" });
+      const orphan = { ...neverLaunchedHost(), jobs: {
+        list: () => [{ id: 'owned', owner: d.sessionId, status: 'running' }],
+        kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }),
+      } };
+      expect(await runtimeControlFor(service).prepareRevisionApproval(candidate.id, approval, orphan))
+        .toMatchObject({ ok: false, code: 'activity-unknown' });
+      expect(service.snapshotSync().events).toEqual(pending.events);
       const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
 
       await service.approveRevision({
@@ -443,7 +546,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, false);
       // The current code digest comes from a persisted run for this D task.
       const stdoutRef = {
         path: "runs/ports/stdout.log", sha256: "d".repeat(64),
@@ -887,7 +990,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     const service = new KanbanService(new FileEventStore(dir), undefined,
       new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance");
     try {
-      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(service, dir, new MemoryExecutionArtifacts(), true);
+      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(service, dir, new MemoryExecutionArtifacts(), true, false);
       service.setContractArtifactStore(artifacts);
       const codeState = await persistDRun(service, dir, d.id, planBody, "request-stale-worktree", "run-stale-worktree", "a".repeat(64));
       const changedPolicyBody: PolicyBody = {
@@ -912,6 +1015,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         if (key === "agents") return neverLaunchedHost().agents;
         if (key === "terminals") return neverLaunchedHost().terminals;
         if (key === "subagents") return neverLaunchedHost().subagents;
+        if (key === "jobs") return neverLaunchedHost().jobs;
         return undefined;
       } };
       registerMainSessionTools(ctx as never, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never, { contractArtifactStore: artifacts });
@@ -985,7 +1089,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, false);
       const requestCode = await persistDRun(service, dir, d.id, planBody, "request-rebind", "run-rebind-old-code", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "rebind" });
       const candidate: RevisionCandidateRecord = {
@@ -1164,7 +1268,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, false);
       const codeState = await persistDRun(service, dir, d.id, planBody, "request-perm", "run-perm", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "perm" });
       const candidate: RevisionCandidateRecord = {
@@ -1235,7 +1339,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, false);
       const codeState = await persistDRun(service, dir, d.id, planBody, "request-activation-failure", "run-activation-failure", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "failed" });
       const candidate: RevisionCandidateRecord = {

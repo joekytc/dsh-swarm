@@ -66,7 +66,12 @@ export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<
   if (reason.startsWith('unknown chain:')) return advise('unknown-binding', 'caller', '从原开工回执核对 chainId，不重复开链。', '取得有效 ID 后');
   if (tool === 'kanban_comment') return advise('comment-unconfirmed', 'caller', '用 kanban_show 对账最新评论。', '确认未写入且具备评论权限');
   if (tool === 'kanban_reopen_chain' || tool === 'kanban_waive_review') {
-    const known = /^(unknown (chain|review task|target task):|review target not resolvable |waiveReview |reopenChain requires |reason required$)/.test(reason);
+    const known = /^(unknown (chain|review task|target task):|review target not resolvable |waiveReview |waiver release |reopenChain requires |reason required$)/.test(reason);
+    if (tool === 'kanban_waive_review' && reason.startsWith('waiver release ')) {
+      return advise('waiver-held-fail-closed', 'human',
+        '豁免被宿主静默闸挡住：该阶段上一次 V 会话还没真正停止。先在看板停掉该阶段的中断会话，再重试同一次豁免。',
+        '上一次会话已停止且豁免重试写入成功', '不要绕过静默闸，也不要改用别的入口重复处置。');
+    }
     const check = tool === 'kanban_reopen_chain'
       ? '先查 kanban_chain；仅链仍为 blocked 且阻塞原因已解决才可重开，不会解除任务依赖。'
       : '先查 kanban_show、kanban_chain；核对 PT/DT 最新终局评审卡、根任务 reviewStatus 为 failed 或 gave-up、返工与后续评审关联唯一且无 triage 冲突。';

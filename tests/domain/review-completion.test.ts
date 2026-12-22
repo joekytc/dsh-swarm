@@ -411,6 +411,63 @@ describe('T09 production DT review completion', () => {
       .rejects.toThrow(/review target/);
     expect(f.service.snapshotSync().events.some(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toBe(false);
   });
+
+  it('V05 rejects a DT submission when the reviewed input changes after a successful preflight', async () => {
+    const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.dt.id };
+    const round = await f.service.openRuntimeRound(target);
+    const identity = await f.service.reserveRuntimeAttempt(target, round.id);
+    const payload = f.accepted();
+    const reviewTarget = payload.metadata.review_evidence.target;
+    await f.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [], reviewTarget,
+    });
+    f.service.setReviewCompletionPreflight(null);
+    const missing = await f.service.preflightCompletion(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
+    expect(missing.ok).toBe(false);
+    expect(missing.errors).toContainEqual(expect.objectContaining({
+      actual: 'review-current-input-verification-unavailable', owner: 'system',
+    }));
+    let inputChanged = false;
+    f.service.setReviewCompletionPreflight(async () => inputChanged ? {
+      ok: false,
+      kind: 'needs-evidence',
+      code: 'review-current-input-mismatch',
+      paths: ['run', 'inputs'],
+      evidenceRefs: [],
+      nextAction: 'Re-run the affected verification on the current delivered input, then resubmit on this DT card.',
+    } : null);
+    const binding = { boundTaskId: f.dt.id };
+    const initial = await f.service.preflightCompletion(f.dt.id, payload, 'dt', binding);
+    expect(initial.ok).toBe(true);
+    expect(f.service.snapshotSync().events.some(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toBe(false);
+
+    inputChanged = true;
+    await expect(f.service.completeTask(f.dt.id, payload, 'dt', binding))
+      .rejects.toThrow(/review-current-input-mismatch/);
+    const afterChange = await f.service.preflightCompletion(f.dt.id, payload, 'dt', binding);
+    expect(afterChange.ok).toBe(false);
+    expect(afterChange.errors).toEqual(expect.arrayContaining([expect.objectContaining({
+      actual: 'review-current-input-mismatch',
+      owner: 'system',
+      fix: expect.stringContaining('Re-run the affected verification'),
+    })]));
+    let state = f.service.snapshotSync();
+    expect(state.tasks.get(f.dt.id)?.status).toBe('running');
+    expect(state.contracts?.reviews.has(f.dt.id)).toBe(false);
+    expect(state.events.filter(event => event.taskId === f.dt.id
+      && ['contract/review-recorded', 'task/completed'].includes(event.kind))).toHaveLength(0);
+
+    inputChanged = false;
+    const revalidated = await f.service.preflightCompletion(f.dt.id, payload, 'dt', binding);
+    expect(revalidated.ok).toBe(true);
+    await expect(f.service.completeTask(f.dt.id, payload, 'dt', binding))
+      .resolves.toMatchObject({ status: 'done' });
+    state = f.service.snapshotSync();
+    expect(state.contracts?.reviews.get(f.dt.id)).toMatchObject({ reasonKind: 'accepted' });
+    expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toHaveLength(1);
+  });
+
   it.each(['accepted', 'accepted-with-approved-gaps'] as const)(
     'persists %s and appends the review before exactly one task completion',
     async acceptance => {

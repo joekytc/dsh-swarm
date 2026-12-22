@@ -53,6 +53,8 @@ export declare function extractPtReason(state: BoardState, chainId: string): str
 export declare function formatIssues(issues: ReviewEvidence['issues']): string;
 /** 最近一次 PT review/passed 的 issues（pass 时即非阻塞建议留档）。 */
 export declare function extractPtPassSuggestions(state: BoardState, chainId: string): ReviewEvidence['issues'];
+/** 仅评审卡：archived 且从未处理过 verdict = 作废（void）。human 归档评审卡即作废，编排器视其不存在。
+ *  非评审卡（p/d/w…）一律返回 false——避免误判"该阶段无卡"而重复建卡。 */
 export declare function isVoidReview(task: Task, events: ReadonlyArray<{
     taskId: string | null;
     kind: string;

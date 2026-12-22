@@ -13,10 +13,11 @@ export declare class Watchdog {
     private timer;
     private readonly kanban;
     private readonly cfg;
+    private readonly agents?;
     constructor(kanban: KanbanService, cfg: {
         staleTimeoutSeconds: number;
         maxRetries: number;
-    });
+    }, agents?: unknown);
     tick(now?: number): Promise<void>;
     /** Newest event that proves the host started work on this card: a claim or a
      *  runtime attempt start both outrank an older heartbeat from a dead attempt. */

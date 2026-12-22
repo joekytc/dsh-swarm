@@ -84,7 +84,7 @@ const SITES: Array<{ needle: string; category: FailureFactCategory; occurrences:
   { needle: "'PT pass advice not transferred: '", category: 'correctable-input', occurrences: 1 },
   { needle: "'checklist contract invalid: '", category: 'correctable-input', occurrences: 1 },
   { needle: "'publication receipt invalid: '", category: 'correctable-input', occurrences: 1 },
-  { needle: "'contract-v2 gate unavailable: verified v2 gate integration is not wired'", category: 'runtime-assembly', occurrences: 2 },
+  { needle: "'contract-v2 gate unavailable: verified v2 gate integration is not wired'", category: 'runtime-assembly', occurrences: 1 },
   { needle: "'contract-v2 GREEN run set repeats a run reference'", category: 'correctable-input', occurrences: 1 },
   { needle: "'contract-v2 GREEN run set is not bound one-to-one to active automated items'", category: 'correctable-input', occurrences: 1 },
   { needle: "'contract-v2 GREEN runs, docs verifications or TDD items do not cover the active plan'", category: 'correctable-input', occurrences: 1 },
@@ -92,6 +92,7 @@ const SITES: Array<{ needle: string; category: FailureFactCategory; occurrences:
 
 describe('completion-check write sites carry their own signed fact', () => {
   it.each(SITES)('%s routes through blockTask', (site) => {
+    expect(SOURCE.split(site.needle).length - 1).toBe(site.occurrences);
     let from = 0;
     for (let i = 0; i < site.occurrences; i++) {
       const start = SOURCE.indexOf(site.needle, from);
@@ -123,11 +124,9 @@ describe('completion-check write sites carry their own signed fact', () => {
     expect(branch).not.toContain('this.blockTask(');
   });
 
-  it('leaves exactly the 6 S0 rows marked keep/undecided on the historical path', () => {
-    // The seventh site lived in the legacy execution-gate branch of completeTask;
-    // that branch is gone with the v1 gate, so the keep/undecided inventory shrinks.
+  it('routes every completion-check block through its signed failure fact', () => {
     const bare = SOURCE.match(/this\.emit\(this\.blockedEvent\(t, (?:reason|error\.message)\)\)/g) ?? [];
-    expect(bare).toHaveLength(6);
+    expect(bare).toEqual([]);
   });
 });
 

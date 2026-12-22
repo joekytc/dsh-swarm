@@ -1,8 +1,10 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { type ApprovalReceipt } from '../domain/execution-contract.js';
-import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionResult, RuntimePolicySnapshot, RuntimeTarget } from '../domain/runtime-execution.js';
+import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimePolicySnapshot, RuntimeTarget } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
+import type { Actor } from '../domain/permissions.js';
+import type { KanbanEvent } from '../domain/types.js';
 export type RevisionApprovalControlResult = {
     ok: true;
     control: RuntimeBlockedDispositionControl;
@@ -11,6 +13,11 @@ export type RevisionApprovalControlResult = {
     code: 'unavailable' | 'stale-block' | 'activity-unknown' | 'permission-denied';
     detail: string;
 };
+export declare const inventoryUnavailable: Readonly<{
+    readonly ok: false;
+    readonly code: "activity-unknown";
+    readonly detail: "Host Agent inventory is unavailable";
+}>;
 /** Server-owned control entry points. Authority objects never cross a tool schema or HTTP body. */
 export declare class RuntimeControlService {
     private readonly kanban;
@@ -29,6 +36,22 @@ export declare class RuntimeControlService {
         reason: string;
         policySnapshot: RuntimePolicySnapshot;
     }): Promise<RuntimePolicySnapshot>;
+    /**
+     * Commit a human review waiver and release the phase gate it owns.
+     *
+     * The waiver disposes exactly one review lineage and never grants a new
+     * quality window. When that phase still carries the rework-limit gate of
+     * the waived lineage, the release needs the Host to prove the interrupted
+     * attempt is stopped; only then does the service open the fresh round that
+     * lets the next V turn bind a new attempt. A gate the waiver does not own
+     * is left untouched.
+     */
+    waiveReviewWithGateRelease(input: {
+        reviewTaskId: string;
+        targetTaskId: string;
+        reason: string;
+        actor: Actor;
+    }, host?: RuntimeQuiescenceHost): Promise<KanbanEvent>;
     continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
@@ -50,7 +73,14 @@ export declare class RuntimeControlService {
      * that never launched anything is recorded as such. Any doubt stays
      * fail-closed: the card keeps its interruption and the human decides.
      */
-    private quiesceForContinuation;
+    quiesceForContinuation(target: RuntimeTarget, expectedInterruptionId: string, host: RuntimeQuiescenceHost): Promise<{
+        ok: true;
+        evidence: RuntimeBlockedDispositionQuiescence;
+    } | {
+        ok: false;
+        code: 'activity-unknown' | 'unavailable' | 'stale-interruption';
+        detail: string;
+    }>;
     applyBlockedDispositionFromBoard(input: RuntimeBlockedDispositionInput, peerIdInput: string, host: RuntimeQuiescenceHost): Promise<RuntimeBlockedDispositionResult>;
     /** Prepare a private unblock authority only after exact Ask Me approval and Host quiescence. */
     prepareRevisionApproval(candidateIdInput: string, approval: ApprovalReceipt, host: RuntimeQuiescenceHost): Promise<RevisionApprovalControlResult>;

@@ -71,6 +71,8 @@ export interface RuntimeHostQuiescenceOptions {
      */
     settledFailure?: boolean;
 }
+/** Read-only: a job or child without a verified owner must never be stopped here. */
+export declare function emptyHostHistory(sessionId: string, host: RuntimeQuiescenceHost): Promise<boolean>;
 /** Verify a vanished Agent's jobs and descendant catalog before recording quiescence. */
 export declare function quiesceMissingRuntimeAgent(sessionId: string, host: RuntimeQuiescenceHost, options: RuntimeHostQuiescenceOptions): Promise<RuntimeHostQuiescenceEvidence>;
 /** Stop one live V2 task Agent and owned PTYs before any recovery round can be created. */

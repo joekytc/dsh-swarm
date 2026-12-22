@@ -1991,6 +1991,58 @@ describe('planning_checklist_save: 官方参数 schema 防线（runtime ToolArgs
       expect(good.isError, JSON.stringify(good)).not.toBe(true);
     } finally { dispose(); }
   });
+  it('keeps a Git status read failure out of INVALID_ARGS and allows recovery after repair', async () => {
+    const repo = mkdtempSync(join(TEST_REPO_BASE, 'broken-git-'));
+    const git = (args: string[]) => execFileSync('git', args, {
+      cwd: repo, stdio: 'ignore',
+      env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+    });
+    git(['init', '--quiet']);
+    writeFileSync(join(repo, 'README.md'), 'fixture', 'utf8');
+    git(['add', 'README.md']);
+    git(['commit', '--quiet', '-m', 'init']);
+    const indexPath = join(repo, '.git', 'index');
+    writeFileSync(indexPath, 'broken index', 'utf8');
+    const { wiki } = makeMemoryWiki();
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    root.provide('agentPresets', { list: async () => [] } as never);
+    new ToolRuntime(root);
+    const tool = buildPlanningTools(deps({
+      wiki, resolveWorkspaceDir: () => repo,
+      tddPlanPreflight: async () => ({
+        ...successfulPreflight(),
+        baseline: { ref: 'refs/heads/feature/contracts', sha: 'a'.repeat(40) },
+      }),
+    })).find(item => item.name === 'planning_checklist_save')!;
+    const dispose = root.tools.register(guardToolDefinition(tool));
+    const agent = { session: { header: { id: 'runtime-planning-git' } }, ctx: root };
+    const call = (callId: string) => root.tools.execute({
+      name: 'planning_checklist_save', callId, agent, signal: new AbortController().signal,
+      arguments: {
+        requirementName: 'Git status boundary',
+        draft: {
+          problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't', docsOnly: true,
+          sources: [{ type: '其他', url: '', note: 'No source' }], prdCollection: [],
+          clarifications: [{ q: 'Goal?', a: 'Preserve repository' }],
+          targetBranch: 'feature/contracts', repoPath: repo,
+        },
+      },
+    } as never);
+    try {
+      const broken = await call('planning-git-broken');
+      expect(broken).toMatchObject({
+        isError: true,
+        error: { message: expect.stringContaining('[git-status-unavailable]') },
+      });
+      expect(broken.error?.info).toBeUndefined();
+      expect(wiki.write).not.toHaveBeenCalled();
+      unlinkSync(indexPath);
+      git(['read-tree', 'HEAD']);
+      const recovered = await call('planning-git-recovered');
+      expect(recovered.isError, JSON.stringify(recovered)).not.toBe(true);
+    } finally { dispose(); }
+  });
   it('历史失败3：files[].expected 用 modify/create 词表 → enum violation 逐条点名', () => {
     const bad = { checklist: { ...baseChecklist,
       manifest: { repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [{ path: 'a.js', expected: 'modify' }, { path: 'b.js', expected: 'create' }] } } };

@@ -1,6 +1,6 @@
 import type { BoardState, KanbanEvent, Task } from './types.js';
 import { canonicalDigest } from './execution-contract.js';
-import { approvedRepoBindings, matchesApprovedRepoBaseline, resolveApprovedRepoBindings } from './contract-policy.js';
+import { approvedRepoBindings, resolveApprovedRepoBindings } from './contract-policy.js';
 import { acceptanceAppliesTo } from './human-acceptance.js';
 import { resolveDtDeliveryTask } from './dt-recheck.js';
 import { transitionTask as transitionRuntimeTask } from './state-machine.js';
@@ -11,10 +11,12 @@ import {
   nextAttemptOrdinal,
   deliveryAnchorsForTask,
   deliveryAnchorSetIssue,
-  resolveReworkSources,
+  deliveryAnchorSourceIssue,
   isPlainRecord,
   isRuntimeEventKind,
   runtimeAttemptKey,
+  runtimeCurrentAttemptSettledOrAbsent,
+  runtimeOrchestrationPhaseOrder,
   runtimeTargetKey,
   runtimeToolUseKey,
   validateRuntimeIdentity,
@@ -292,7 +294,20 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       openedAt: event.at,
     };
     const rounds = new Map(runtime.rounds).set(roundId, round);
-    const currentByTarget = new Map(runtime.currentByTarget).set(targetKey, {
+    const currentByTarget = new Map(runtime.currentByTarget);
+    if (target.kind === 'orchestration') {
+      const targetOrder = runtimeOrchestrationPhaseOrder(target.phase);
+      for (const [key, existing] of currentByTarget) {
+        if (!existing.interruptionId || key === targetKey
+          || existing.target.kind !== 'orchestration'
+          || existing.target.chainId !== event.chainId) continue;
+        const existingOrder = runtimeOrchestrationPhaseOrder(existing.target.phase);
+        if (existingOrder < 0 || targetOrder < 0 || existingOrder >= targetOrder) continue;
+        if (!runtimeCurrentAttemptSettledOrAbsent(state, existing)) continue;
+        currentByTarget.set(key, { ...existing, interruptionId: null });
+      }
+    }
+    currentByTarget.set(targetKey, {
       target, roundId, attemptId: null, interruptionId: null,
     });
     let continueReceipts = runtime.continueReceipts;
@@ -481,21 +496,13 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     if ((task.reworkOfTaskId ?? null) !== anchor.sourceTaskId) {
       throw new Error('runtime projection: delivery worktree anchor source delivery mismatch');
     }
-    const active = state.contracts?.active.get(task.chainId);
-    const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
-    const approvedBindings = policy ? approvedRepoBindings(policy.body) : [];
-    if (anchor.sourceTaskId && approvedBindings.length > 1) {
-      resolveReworkSources(state, task.chainId, anchor.sourceTaskId, approvedBindings, anchor);
-    } else if (anchor.sourceTaskId) {
-      const source = state.tasks.get(anchor.sourceTaskId);
-      const metadata = source ? state.handoffs.get(source.id)?.metadata : undefined;
-      if (!source || source.chainId !== task.chainId || source.assignee !== 'd' || source.mode !== 'execute'
-        || source.status !== 'done' || metadata?.['commit_hash'] !== anchor.baseSha) {
-        throw new Error('runtime projection: rework delivery anchor must use the completed source D commit');
-      }
-    } else if (!matchesApprovedRepoBaseline(policy?.body, anchor.repoDir, anchor.baseSha)) {
-      throw new Error('runtime projection: initial delivery anchor must use the approved repository baseline; bind repoDir and baseSha from the same approved policy binding, then retry');
-    }
+    const sourceIssue = deliveryAnchorSourceIssue(state, task, anchor);
+    if (sourceIssue) throw new Error('runtime projection: ' + sourceIssue);
+    const approvedBindings = (() => {
+      const active = state.contracts?.active.get(task.chainId);
+      const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+      return policy ? approvedRepoBindings(policy.body) : [];
+    })();
     const existingAnchors = deliveryAnchorsForTask(runtime, task.id);
     if (existingAnchors.some(existing => existing.repoDir === anchor.repoDir)) {
       throw new Error(`runtime projection: [anchor-duplicate-for-repo]: delivery worktree anchors allow only one anchor per repository per D task (duplicate: ${anchor.repoDir}). Keep the existing anchor for this repository or bind a different approved repository, then retry.`);

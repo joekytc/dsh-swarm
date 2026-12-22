@@ -327,6 +327,106 @@ describe('TaskDrawer', () => {
     expect(screen.getByRole('button', { name: '解除阻塞' }).closest('div')).toBeTruthy();
   });
 
+  it('renders D formal revision approval as an owning-session Ask Me decision without an ordinary unblock', () => {
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    renderDetail({
+      task: { ...task, status: 'blocked', assignee: 'd', mode: 'execute' },
+      events: [
+        ...events,
+        { seq: 20, chainId: chain.id, taskId: task.id, kind: 'task/blocked',
+          payload: { reason: 'approved method cannot execute', category: 'plan-revision-required', owner: 'human-decision',
+            failureFact: { code: 'revision-approval-required', owner: 'human-decision', category: 'plan-revision-required',
+              nextAction: 'Review candidate rev-ui-9 in the owning session using Ask Me before resuming D.' } },
+          author: 'system', at: 20 },
+        { seq: 21, chainId: chain.id, taskId: task.id, kind: 'task/commented',
+          payload: { body: '[revision-request] candidateId=rev-ui-9; waiting for Ask Me.' }, author: 'system', at: 21 },
+      ],
+      runtime: { v2: true, chainId: chain.id, taskId: task.id, lifecycle: 'blocked', activity: 'blocked',
+        delivery: null, identity: null, stop: null, waitingFor: null, actions: [{ kind: 'none' }] },
+      dispositions: [],
+    });
+    const text = screen.getByRole('note', { name: '待你决定' }).textContent ?? '';
+    expect(text).toContain('待批准方法修订');
+    expect(text).toContain('kanban_approve_tdd_revision(rev-ui-9)');
+    expect(text).toContain('Ask Me');
+    expect(text).not.toContain('等待 D 通过受控修订路径');
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
+  });
+
+  it('exposes the server-qualified budget continuation as an explicit finite-window approval', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    renderDetail({
+      task: { ...task, status: 'interrupted', assignee: 'd', mode: 'execute' },
+      events: [...events, { seq: 10, chainId: chain.id, taskId: task.id, kind: 'runtime/interrupted',
+        payload: { id: 'int-green', code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'contract true-green failure budget exhausted: 5/5 for obligation-a',
+          evidenceRefs: ['quality-obligation:obligation-a'] }, author: 'system', at: 10 }],
+      runtime: { v2: true, chainId: chain.id, taskId: task.id, lifecycle: 'interrupted', activity: 'interrupted',
+        delivery: null, identity: null,
+        stop: { code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'contract true-green failure budget exhausted: 5/5 for obligation-a',
+          evidenceRefs: ['quality-obligation:obligation-a'] },
+        waitingFor: null,
+        actions: [{ kind: 'continue', target, interruptionId: 'int-green', noteOptional: true }] },
+      continueAction: { target, interruptionId: 'int-green' },
+      onAction,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '批准追加验证预算' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'continue', taskId: task.id, expectedInterruptionId: 'int-green',
+    }));
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+    expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('在任务卡批准追加有限验证预算');
+  });
+
+  it('offers a finite rework-window decision on a completed review card without reopening it', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const reviewTask: Task = { ...task, assignee: 'dt', mode: 'review-impl', status: 'done' };
+    const target = { kind: 'orchestration' as const, chainId: chain.id, phase: 'dt' as const };
+    renderDetail({
+      task: reviewTask,
+      runtime: {
+        v2: true, chainId: chain.id, taskId: reviewTask.id, lifecycle: 'done', activity: '完成',
+        delivery: null, identity: null, waitingFor: null,
+        stop: { code: 'rework-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'DT review lineage exhausted its rework window',
+          evidenceRefs: ['rework-role:dt', 'rework-root:t_d'] },
+        actions: [{ kind: 'continue', target, interruptionId: 'int-rework', noteOptional: true }],
+      },
+      continueAction: { target, interruptionId: 'int-rework' },
+      onAction,
+    });
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: '续跑说明' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '批准新增返工窗口' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'continue', taskId: reviewTask.id, target, expectedInterruptionId: 'int-rework',
+    }));
+    expect(onAction.mock.calls.at(-1)![0]).not.toHaveProperty('continuationNote');
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+  });
+
+  it('shows a model-unavailable V2 interruption as environment recovery instead of a human decision', () => {
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    renderDetail({
+      task: { ...task, status: 'interrupted' },
+      events: [...events, { seq: 10, chainId: chain.id, taskId: task.id, kind: 'runtime/interrupted',
+        payload: { id: 'stop-model', code: 'model-unavailable', category: 'environment-unavailable',
+          confidence: 'verified', detail: 'model-unavailable: provider offline', evidenceRefs: [] },
+        author: 'system', at: 10 }],
+      runtime: { v2: true, chainId: chain.id, taskId: task.id, lifecycle: 'interrupted', activity: 'interrupted',
+        delivery: null, identity: null,
+        stop: { code: 'model-unavailable', category: 'environment-unavailable', confidence: 'verified',
+          detail: 'model-unavailable: provider offline', evidenceRefs: [] }, waitingFor: null,
+        actions: [{ kind: 'continue', target, interruptionId: 'stop-model', noteOptional: true }] },
+      continueAction: { target, interruptionId: 'stop-model' },
+    });
+    expect(screen.queryByRole('note', { name: '待你决定' })).toBeNull();
+    expect(screen.getByRole('button', { name: '继续恢复' })).toBeTruthy();
+    expect(screen.getByText(/model-unavailable: provider offline/)).toBeTruthy();
+  });
+
   it('requires a second click before destructive archive fires', () => {
     const onAction = vi.fn();
     renderDetail({ task: { ...task, status: 'failed' }, onAction });
@@ -353,6 +453,22 @@ describe('TaskDrawer', () => {
     expect(receipt.textContent).toContain('当前等待：');
     expect(receipt.textContent).toContain('下一步：');
     void sideTask;
+  });
+
+  it('offers the current epoch recheck even when the diagnosis belongs to the system', () => {
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    renderDetail({
+      task: { ...task, status: 'blocked', blockedEpochId: 'bound-epoch' },
+      events: [...events, { seq: 10, chainId: chain.id, taskId: task.id, kind: 'task/blocked',
+        payload: { reason: 'runner-interrupted: offline', owner: 'human-env', category: 'environment' }, author: 'system', at: 10 }],
+      runtime: { v2: true, chainId: chain.id, taskId: task.id, lifecycle: 'blocked', activity: 'blocked',
+        delivery: null, identity: null, stop: null, waitingFor: null,
+        actions: [{ kind: 'disposition', target, dispositions: ['continue'], reasonRequired: true }] },
+      dispositions: ['continue'],
+    });
+    expect(screen.getByLabelText('当前等待').textContent).not.toContain('自动恢复');
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    expect(screen.getByRole('radio', { name: /继续修/ })).toBeTruthy();
   });
 
   it('keeps system-managed diagnosis visible without a user decision or recovery buttons', () => {
@@ -405,7 +521,7 @@ describe('TaskDrawer', () => {
     });
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
     expect(screen.getByText(/需要你决定/)).toBeTruthy();
-    expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('验证失败预算');
+    expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('验证预算');
   });
 
   it('running 任务不显示任何操作按钮（操作收敛为非 running 态专属）', () => {

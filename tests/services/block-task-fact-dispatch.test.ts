@@ -91,7 +91,9 @@ describe('blockTask consumes a signed failure fact as the single write authority
     const { service, task } = await activeV2Task();
     await service.blockTask(task.id, 'waiting on an upstream decision', 'system');
     const state = await service.snapshot();
-    expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(true);
+    const blocked = state.events.find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    expect(blocked).toBeDefined();
+    expect(blocked?.payload['failureFact']).toMatchObject({ disposition: 'blocked' });
     expect(state.tasks.get(task.id)?.status).toBe('blocked');
   });
 

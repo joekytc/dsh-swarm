@@ -1487,7 +1487,7 @@ describe('completeTask gateHook（实测闸）', () => {
     } finally { fixture.dispose(); }
   });
 
-  it('v2 gate blocks final completion when the active plan changes while checklist validation is pending', async () => {
+  it('v2 gate rejects a stale completion without freezing the D card when the active plan changes while checklist validation is pending', async () => {
     const fixture = await realV2DGateFixture();
     const { svc, chain, task, handoff, policyRef, planRef, greenRuns } = fixture;
     const entered = deferred();
@@ -1516,8 +1516,13 @@ describe('completeTask gateHook（实测闸）', () => {
       release.resolve();
       await expect(first).rejects.toThrow(/changed before completed/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      expect(state.tasks.get(task.id)?.status).toBe('running');
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      const rejection = state.events.findLast(event => event.taskId === task.id && event.kind === 'task/completion-rejected');
+      expect(rejection?.payload['failureFact']).toMatchObject({
+        disposition: 'correctable', code: 'contract-v2-active-evidence-changed',
+      });
     } finally {
       release.resolve();
       if (first) await Promise.allSettled([first]);

@@ -90,11 +90,13 @@ export function TaskDrawer(props: {
     : props.waiting;
   const systemManaged = attention.kind === 'system';
   const humanDecision = attention.kind === 'human-decision';
-  const showContinue = task.status === 'interrupted' && Boolean(props.continueAction)
-    && (attention.kind === 'paused' || attention.kind === 'unknown' || attention.kind === 'system');
-  const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0 && !systemManaged;
+  const phaseGateContinue = task.status === 'done' && props.continueAction?.target.kind === 'orchestration';
+  const showContinue = phaseGateContinue || (task.status === 'interrupted' && Boolean(props.continueAction)
+    && (!!runtime?.v2 || attention.kind === 'paused' || attention.kind === 'unknown' || attention.kind === 'system'));
+  const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0
+    && (runtime?.v2 ? !!task.blockedEpochId && runtime.actions.some(action => action.kind === 'disposition') : !systemManaged);
   const showRetry = task.status === 'failed' && !systemManaged;
-  const manualRecovery = task.status === 'interrupted' && Boolean(props.continueAction);
+  const manualRecovery = phaseGateContinue || (task.status === 'interrupted' && Boolean(props.continueAction));
   const [tab, setTab] = useState<string>('overview');
   const [pending, setPending] = useState<{
     kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition;
@@ -110,6 +112,11 @@ export function TaskDrawer(props: {
   const [unblockOk, setUnblockOk] = useState(false);
   const [continueBusy, setContinueBusy] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
+  const continueLabel = continueBusy ? '正在恢复…'
+    : runtime?.v2 && decision?.category === 'budget' ? '批准追加验证预算'
+      : runtime?.v2 && decision?.category === 'rework-limit' ? '批准新增返工窗口'
+        : runtime?.v2 && humanDecision ? '确认后继续恢复'
+          : systemManaged ? '继续恢复' : '继续';
   const [continuedInterruption, setContinuedInterruption] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [comment, setComment] = useState('');
@@ -153,7 +160,7 @@ export function TaskDrawer(props: {
   const submitContinue = async () => {
     const action = props.continueAction;
     if (!action || continueBusy || continuedInterruption === action.interruptionId) return;
-    const continuationNote = note.trim();
+    const continuationNote = phaseGateContinue ? '' : note.trim();
     if (continueRequest.current?.interruptionId !== action.interruptionId || continueRequest.current.note !== continuationNote) {
       continueRequest.current = { interruptionId: action.interruptionId, requestId: newActionRequestId(), note: continuationNote };
     }
@@ -245,10 +252,10 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在恢复…' : systemManaged ? '继续恢复' : '继续'}</button>}
+          {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueLabel}</button>}
           {showUnblock && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {showRetry && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
-          {['done', 'failed'].includes(task.status) && !systemManaged && (
+          {['done', 'failed'].includes(task.status) && !systemManaged && !phaseGateContinue && (
             <button type="button" data-confirming={pending?.kind === 'archive' || undefined} onClick={pending?.kind === 'archive' ? submitArchive : () => arm('archive')}>
               {pending?.kind === 'archive' ? '确认归档' : '归档'}
             </button>
@@ -264,7 +271,7 @@ export function TaskDrawer(props: {
           </div>
         )}
       </header>
-      {!props.readOnly && showContinue && props.continueAction && continuedInterruption !== props.continueAction.interruptionId && (
+      {!props.readOnly && showContinue && props.continueAction && !phaseGateContinue && continuedInterruption !== props.continueAction.interruptionId && (
         <section aria-label="中断恢复">
           <label>续跑说明（选填）
             <textarea className="dsh-kb-comment-input" aria-label="续跑说明" rows={2} value={note}
@@ -300,7 +307,9 @@ export function TaskDrawer(props: {
       )}
       {systemManaged && (
         <div className={`dsh-kb-system-note${manualRecovery ? ' dsh-kb-system-note--interrupted' : ''}`} role="status">
-          {manualRecovery
+          {runtime?.v2 && task.status === 'blocked'
+            ? <>{showUnblock ? '可申请复核，条件满足后继续原卡。' : '阻塞条件尚未核实。'}{attention.reason}</>
+            : manualRecovery || (runtime?.v2 && task.status === 'interrupted')
             ? <>中断：{compactInterruptionReason(attention.reason)}</>
             : <>系统正在处理，无需操作。技术诊断保留在审计记录中。
               {attention.reason ? <span className="dsh-kb-system-note__detail">{attention.reason}</span> : null}</>}
@@ -476,7 +485,7 @@ export function TaskDrawer(props: {
         </section>
       )}
       {/* 豁免评审弹窗（2026-09-15）：由行内编辑改为弹窗确认——行内输入框会挤压 header 按钮（文字被迫竖排） */}
-      {!props.readOnly && !systemManaged && pending?.kind === 'unblock' && (
+      {!props.readOnly && showUnblock && pending?.kind === 'unblock' && (
         <div className="dsh-kb-rename-overlay" onClick={(e) => { e.stopPropagation(); if (!unblockBusy) { setPending(null); setUnblockError(null); } }}>
           <div
             className="dsh-kb-rename-modal"

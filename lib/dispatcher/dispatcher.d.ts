@@ -30,7 +30,7 @@ export interface DispatcherDeps {
         taskId: string;
         chainId: string;
         interruptionId: string;
-    }) => Promise<void>;
+    }) => Promise<void | 'not-attempted' | 'declined'>;
     /** Deliver one finished verification result to the card that asked for it. */
     deliverVerification?: (input: {
         taskId: string;
@@ -41,7 +41,7 @@ export interface DispatcherDeps {
  *  - failed 且 attempts<maxRetries 的任务重派（claim→running，AgentRunner resume 同一会话）；
  *        attempts≥maxRetries 熔断 blocked(gave_up)。
  *  - lastSeq 持久化，重启后仅唤醒 lastSeq 之后的事件。
- *  - inFlight 互斥，防止慢 tick 与下一轮并发重复派发同一任务。 */
+ *  - Serialize snapshot scans, then isolate in-flight work by chain. */
 export declare class Dispatcher {
     private readonly kanban;
     private readonly runner;
@@ -54,14 +54,16 @@ export declare class Dispatcher {
     private readonly chainStallWatchdog;
     private readonly autoRecover?;
     private readonly deliverVerification?;
-    private readonly autoRecoveryAttempted;
+    private readonly recoveryAfter;
+    private readonly recoveryNoEffectChecks;
     private chainCursors;
     private cursorsLoaded;
-    private wakeResults;
     private taskRuns;
     private backgroundRuns;
     private orphanReconciled;
-    private inFlight;
+    private scanning;
+    private readonly dispatching;
+    private checkingStalls;
     private purgeGeneration;
     private purgesInFlight;
     private timer;
@@ -71,6 +73,7 @@ export declare class Dispatcher {
     private saveCursors;
     private ensureCursors;
     tick(): Promise<void>;
+    private dispatchChain;
     /** V2 task execution is scheduled only from a persisted round and reserved identity. */
     private launchTaskRun;
     /** Track a background operation so callers can wait for its settlement. */

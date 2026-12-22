@@ -105,17 +105,30 @@ function dataFieldOf(e: unknown, key: string): unknown {
   return data?.[key];
 }
 
+function errorDetailOf(error: unknown): string {
+  if (typeof error === 'string') return error.trim();
+  if (!error || typeof error !== 'object') return '';
+  const rec = error as Record<string, unknown>;
+  for (const key of ['message', 'reason', 'code']) {
+    const value = rec[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  const info = rec['info'];
+  return info && typeof info === 'object' ? errorDetailOf(info) : '';
+}
+
 function toolResultDetail(e: unknown): string {
   const message = (dataFieldOf(e, 'message') ?? {}) as Record<string, unknown>;
   const error = message['error'] ?? dataFieldOf(e, 'error');
   if (typeof error === 'string' && error.trim()) return error.trim().slice(0, 200);
   const content = message['content'];
+  let contentText = '';
   if (Array.isArray(content)) {
-    const text = content.map(entry => (entry && typeof entry === 'object'
+    contentText = content.map(entry => (entry && typeof entry === 'object'
       ? String((entry as Record<string, unknown>)['text'] ?? '') : '')).filter(Boolean).join(' ').trim();
-    if (text) return text.slice(0, 200);
   }
-  return '工具返回失败';
+  const detail = contentText || errorDetailOf(error);
+  return detail ? detail.slice(0, 200) : '工具返回失败';
 }
 
 /** Classify how the named tools behaved in one session.
@@ -142,8 +155,12 @@ export function toolCallOutcome(events: readonly unknown[], names: ReadonlySet<s
     const callId = String(message?.['toolCallId'] ?? dataFieldOf(ev, 'callId') ?? '');
     const name = callId ? (nameByCallId.get(callId) ?? '') : String(dataFieldOf(ev, 'name') ?? '');
     if (!name || !names.has(name)) continue;
+    const dataError = dataFieldOf(ev, 'error');
+    const messageError = message?.['error'];
+    const hasError = (value: unknown) => value !== undefined && value !== null && value !== ''
+      && !(typeof value === 'object' && Object.keys(value as object).length === 0);
     const failed = message?.['isError'] === true || dataFieldOf(ev, 'isError') === true
-      || typeof dataFieldOf(ev, 'error') === 'string' || typeof message?.['error'] === 'string';
+      || hasError(messageError) || hasError(dataError);
     if (failed) failures.push({ name, detail: toolResultDetail(ev) });
   }
   if (failures.length > 0) return { kind: 'tool-rejected', failures };

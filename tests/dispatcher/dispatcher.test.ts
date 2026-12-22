@@ -1,5 +1,7 @@
+import * as runtimeExecution from '../../src/domain/runtime-execution.js';
+import * as verificationDelivery from '../../src/dispatcher/verification-delivery.js';
 import { describe, it, expect, vi } from 'vitest';
-import { Dispatcher } from '../../src/dispatcher/dispatcher.js';
+import { Dispatcher, type DispatcherDeps } from '../../src/dispatcher/dispatcher.js';
 import { makeWakeImpl } from '../../src/dispatcher/assembly.js';
 import { reconcileOrchestrations, collectExecutingChains } from '../../src/dispatcher/reconcile.js';
 import { STALL_WATCHDOG_TICKS, STALL_WATCHDOG_REWAKE_LIMIT } from '../../src/dispatcher/stall-watchdog.js';
@@ -16,10 +18,12 @@ import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
 import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 
 function makeDispatcher(
   svc: KanbanService,
-  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; waker?: EventWaker; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> }; autoRecover?: (input: { taskId: string; chainId: string; interruptionId: string }) => Promise<void> },
+  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; waker?: EventWaker; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> }; deliverVerification?: DispatcherDeps['deliverVerification']; autoRecover?: DispatcherDeps['autoRecover'] },
 ) {
   const waker = opts.waker ?? new EventWaker({} as never, {} as never);
   if (opts.wakes) waker.setWakeImpl(async (chainId: string) => { opts.wakes!.push(chainId); });
@@ -34,6 +38,7 @@ function makeDispatcher(
     agents: opts.agents,
     stallProbe: opts.stallProbe,
     autoRecover: opts.autoRecover,
+    deliverVerification: opts.deliverVerification,
   });
 }
 
@@ -155,6 +160,30 @@ describe('Dispatcher', () => {
       expect(attempts).toBe(1);
       expect(service.snapshotSync().tasks.get(failed.id)?.status).toBe('interrupted');
 
+      let available = false;
+      const recover = vi.fn(async ({ interruptionId }: { interruptionId: string }) => {
+        if (!available) return 'not-attempted' as const;
+        const result = await runtimeControlFor(service).continueFromBoard({
+          requestId: 'auto:' + interruptionId, target: failedTarget, expectedInterruptionId: interruptionId,
+        }, quiescenceHostStub());
+        expect(result.ok).toBe(true);
+      });
+      const delayed = makeDispatcher(service, {
+        stateFile: join(dir, 'delayed.json'), autoRecover: recover,
+        runner: { runTask: async id => { dispatched.push(id); } },
+      });
+      await delayed.tick();
+      await delayed.tick();
+      expect(recover).toHaveBeenCalledTimes(1);
+      available = true;
+      clock.mockReturnValue(failedEvent.at + 65000);
+      await Promise.all([delayed.tick(), delayed.tick()]);
+      await delayed.tick();
+      await delayed.settled();
+      expect(recover).toHaveBeenCalledTimes(2);
+      expect(service.snapshotSync().runtime.continueReceipts.get('auto:stop-failed')?.target).toEqual(failedTarget);
+      expect(dispatched.filter(id => id === failed.id)).toHaveLength(1);
+
       const restartedTask = await service.createTask({ chainId: chain.id, title: 'restart', assignee: 'v', mode: 'kb' }, 'v');
       const restartTarget = { kind: 'task' as const, chainId: chain.id, taskId: restartedTask.id };
       const restartRound = await service.openRuntimeRound(restartTarget);
@@ -187,6 +216,112 @@ describe('Dispatcher', () => {
       expect(service.snapshotSync().runtime.continueReceipts.get('auto:stop-restart')).toMatchObject({
         sourceKind: 'board', target: restartTarget,
       });
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['zero', [0]],
+    ['empty', []],
+  ] as const)('retries a no-effect auto recovery after %s-delay without fencing the interruption', async (_label, retryDelaysMs) => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-auto-zero-delay-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'zero delay', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        runtimePolicySnapshot: { ...DEFAULT_RUNTIME_POLICY, retryDelaysMs: [...retryDelaysMs] } }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      const task = await service.createTask({ chainId: chain.id, title: 'recovering', assignee: 'v', mode: 'kb' }, 'v');
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.interruptRuntime(identity, {
+        id: 'stop-zero-delay', identity, target, code: 'runtime-unavailable', category: 'environment-unavailable',
+        source: 'host', confidence: 'verified', detail: 'temporary infrastructure failure', evidenceRefs: ['host:temporary'],
+      });
+      const interrupted = service.snapshotSync().events.find(event => event.kind === 'runtime/interrupted' && event.payload['id'] === 'stop-zero-delay')!;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(interrupted.at);
+      let calls = 0;
+      const dispatcher = makeDispatcher(service, {
+        stateFile: join(dir, 'state.json'),
+        runner: { runTask: async () => {} },
+        autoRecover: async ({ taskId, chainId, interruptionId }) => {
+          calls += 1;
+          if (calls <= 2) return 'not-attempted';
+          const result = await runtimeControlFor(service).continueFromBoard({
+            requestId: `auto:${interruptionId}`, target: { kind: 'task', chainId, taskId }, expectedInterruptionId: interruptionId,
+          }, quiescenceHostStub());
+          expect(result).toMatchObject({ ok: true });
+        },
+      });
+      await dispatcher.tick();
+      expect(calls).toBe(1);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+      await dispatcher.tick();
+      expect(calls).toBe(2);
+      await dispatcher.tick();
+      expect(calls).toBe(3);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+      await dispatcher.tick();
+      expect(calls).toBe(3);
+      clock.mockRestore();
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds no-effect host inventory checks without consuming successful recovery receipts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-inventory-bounded-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'inventory bounded', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        runtimePolicySnapshot: { ...DEFAULT_RUNTIME_POLICY, maxAttemptsPerRound: 2, retryDelaysMs: [0, 0] } }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      const task = await service.createTask({ chainId: chain.id, title: 'waiting', assignee: 'v', mode: 'kb' }, 'v');
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.interruptRuntime(identity, {
+        id: 'stop-inventory', identity, target, code: 'runtime-unavailable', category: 'environment-unavailable',
+        source: 'host', confidence: 'verified', detail: 'temporary infrastructure failure', evidenceRefs: [],
+      });
+      const clockSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+      let calls = 0;
+      const dispatcher = makeDispatcher(service, {
+        stateFile: join(dir, 'state.json'), runner: { runTask: async () => {} },
+        autoRecover: async () => { calls += 1; return 'not-attempted'; },
+      });
+      await dispatcher.tick();
+      await dispatcher.tick();
+      await dispatcher.tick();
+      expect(calls).toBe(2);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+      expect(service.snapshotSync().runtime.continueReceipts.size).toBe(0);
+      clockSpy.mockRestore();
     } finally {
       vi.restoreAllMocks();
       await fixture.dispose();
@@ -452,6 +587,105 @@ describe('Dispatcher', () => {
     }
   });
 
+  it.each(['wake', 'recovery', 'delivery'] as const)('dispatches a healthy chain before a slow independent %s settles', async stage => {
+    const dir = mkdtempSync(join(tmpdir(), 'dispatch-independent-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      await seedV2ChainForDispatch(store, { id: 'slow', workspaceDir: dir });
+      await approveV2ChainForDispatch(service, 'slow');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'healthy', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      const task = await service.createTask({ chainId: chain.id, title: 'independent', assignee: 'v', mode: 'kb' }, 'v');
+      const slow = await service.createTask({ chainId: 'slow', title: 'isolated', assignee: 'v', mode: 'kb' }, 'v');
+      await service.claimTask(slow.id, 'system');
+      await service.blockTask(slow.id, 'awaiting probe', 'system');
+      const waker = new EventWaker({} as never, {} as never);
+      const order: string[] = [];
+      const pause = async () => {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        order.push(stage);
+      };
+      // Inject the due decision to measure scheduler isolation independently
+      // of the host and evidence readers. The healthy reservation is real.
+      if (stage === 'recovery') vi.spyOn(runtimeExecution, 'runtimeAutoRecoveryDue')
+        .mockImplementation((_, t) => t.id !== slow.id ? null : {
+          target: { kind: 'task', chainId: slow.chainId, taskId: t.id },
+          interruptionId: 'slow', requestId: 'auto:slow', autoCount: 0,
+        });
+      if (stage === 'delivery') vi.spyOn(verificationDelivery, 'verificationDeliveryDue')
+        .mockImplementation((_, t) => t.id !== slow.id ? null : {
+          taskId: t.id, chainId: slow.chainId, sessionId: t.sessionId, attemptId: 'slow',
+          itemIds: ['item'], assessmentIds: ['assessment'], runIds: ['run'],
+        });
+      waker.setWakeImpl(async id => {
+        if (stage === 'wake' && id === 'slow' && !order.includes(stage)) await pause();
+      });
+      const dispatcher = makeDispatcher(service, {
+        waker, stateFile: join(dir, 'state.json'),
+        autoRecover: pause, deliverVerification: pause,
+        runner: { runTask: async (id, identity) => {
+          expect(identity?.target).toEqual({ kind: 'task', chainId: chain.id, taskId: task.id });
+          order.push(id);
+          console.info('healthy-runner-ms', stage, performance.now() - start);
+        } },
+      });
+      const start = performance.now();
+      await dispatcher.tick();
+      await dispatcher.settled();
+      expect(order).toEqual([task.id, stage]);
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatches work arriving on the next tick while another chain is still waking', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dispatch-independent-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      await seedV2ChainForDispatch(store, { id: 'slow', workspaceDir: dir });
+      await approveV2ChainForDispatch(service, 'slow');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'healthy', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      let release!: () => void;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const slow = new Promise<void>(resolve => { entered = resolve; });
+      const waker = new EventWaker({} as never, {} as never);
+      waker.setWakeImpl(async id => {
+        if (id === 'slow') { entered(); await wait; }
+      });
+      const runTask = vi.fn(async (_id: string) => {});
+      const dispatcher = makeDispatcher(service, { waker, runner: { runTask }, stateFile: join(dir, 'state.json') });
+      const first = dispatcher.tick();
+      try {
+        await slow;
+        const task = await service.createTask({ chainId: chain.id, title: 'late', assignee: 'v', mode: 'kb' }, 'v');
+        await dispatcher.tick();
+        await dispatcher.settled(chain.id);
+        expect(runTask).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({ target: { kind: 'task', taskId: task.id, chainId: chain.id } }));
+      } finally { release(); await first; }
+    } finally {
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('wakes independent chains concurrently when one chain wake is slow', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-cross-chain-'));
     try {
@@ -518,15 +752,23 @@ describe('Dispatcher', () => {
         wakes.push(chainId);
         if (chainId === slow.id && ++slowWakes === 1) await slowGate;
       });
-      const dispatcher = makeDispatcher(service, {
-        waker,
-        stateFile: join(dir, 'dispatcher-state.json'),
-      });
+      const stateFile = join(dir, 'dispatcher-state.json');
+      const dispatcher = makeDispatcher(service, { waker, stateFile });
       const tick = dispatcher.tick();
       for (let attempt = 0; attempt < 100 && wakes.filter(id => id === fast.id).length < 2; attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 5));
       }
       expect(wakes.filter(id => id === fast.id)).toHaveLength(2);
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        try { if (JSON.parse(readFileSync(stateFile, 'utf8')).chainSeq?.[fast.id] !== undefined) break; }
+        catch { /* the slow chain has not yielded the first persisted cursor yet */ }
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      const persisted = JSON.parse(readFileSync(stateFile, 'utf8')) as { chainSeq?: Record<string, number> };
+      const fastLastSeq = [...service.snapshotSync().events].filter(event => event.chainId === fast.id).at(-1)!.seq;
+      const slowLastSeq = [...service.snapshotSync().events].filter(event => event.chainId === slow.id).at(-1)!.seq;
+      expect(persisted.chainSeq?.[fast.id]).toBe(fastLastSeq);
+      expect(persisted.chainSeq?.[slow.id] ?? -1).toBeLessThan(slowLastSeq);
       await new Promise(resolve => setTimeout(resolve, 20));
       releaseSlow();
       await tick;

@@ -19,6 +19,8 @@ export declare function bindRuntimeIdentity(agent: object, identityInput: Runtim
 export declare function hasRuntimeIdentityBinding(agent: object): boolean;
 /** Resolve the mutable identity for existing Agent hooks; null means the Agent is fenced. */
 export declare function runtimeIdentityForAgent(agent: object, fallback?: RuntimeIdentity): RuntimeIdentity | null;
+/** Observe identity changes on this Agent incarnation without widening tool-call authority. */
+export declare function onRuntimeIdentityChange(agent: object, listener: (identity: RuntimeIdentity | null) => void): () => void;
 /** Called only after cancel + whenIdle + child/terminal checks succeed for this same Agent. */
 export declare function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeIdentity): boolean;
 /** True when this Agent has already moved beyond the supplied older attempt. */

@@ -798,10 +798,12 @@ describe('KanbanBoard', () => {
     const fixture = workflowFixture();
     // 解除阻塞是已采纳 V2 链的能力；旧链只读，不提供恢复入口。
     fixture.chains.get('ch_blocked')!.executionContractVersion = 2;
-    fixture.runtime.adoptedChains.set('ch_blocked', DEFAULT_RUNTIME_POLICY);
+    fixture.runtime.adoptedChains.set('ch_blocked', { ...DEFAULT_RUNTIME_POLICY, blockedDispositionVersion: 1 });
+    fixture.tasks.get('t_blocked')!.blockedEpochId = 'current-epoch';
     fixture.events.push({
       seq: 20, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/blocked',
-      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      payload: { reason: 'runner-interrupted: offline', category: 'environment', owner: 'human-env',
+        blockEpoch: { id: 'current-epoch', identity: null } },
       author: 'system', at: 900,
     });
     const postAction = vi.fn(async () => { throw new Error('server rejected'); });
@@ -813,7 +815,7 @@ describe('KanbanBoard', () => {
     expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
     expect(screen.queryByText(/已解除阻塞/)).toBeNull();
   });
-  it('does not expose continue or unblock actions for a system-recoverable interrupted card', () => {
+  it.each([true, false])('requires a bound interruption for the recovery button (%s)', bound => {
     history.replaceState({ kanbanTaskId: 't_d' }, '');
     const fixture = workflowFixture();
     const task = fixture.tasks.get('t_d')!;
@@ -825,14 +827,15 @@ describe('KanbanBoard', () => {
       target, roundId: 'round', attemptId: 'attempt', interruptionId: 'stop',
     });
     fixture.runtime.interruptions.set('stop', {
-      id: 'stop', identity: null, target, code: 'host-interrupted', category: 'environment-unavailable',
+      id: 'stop', identity: bound ? { target, roundId: 'round', attemptId: 'attempt', sessionId: task.sessionId } : null, target, code: 'host-interrupted', category: 'environment-unavailable',
       source: 'host', confidence: 'verified', detail: 'lock timeout while resuming', evidenceRefs: [],
     });
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
     expect(screen.getByText('中断')).toBeTruthy();
     expect(screen.getByText(/lock timeout while resuming/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
-    expect(screen.getByRole('button', { name: '继续恢复' })).toBeTruthy();
+    if (bound) expect(screen.getByRole('button', { name: '继续恢复' })).toBeTruthy();
+    else expect(screen.queryByRole('button', { name: '继续恢复' })).toBeNull();
     expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });

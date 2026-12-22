@@ -75,7 +75,9 @@ function captureDraftRepo(workspace: string | null, requestedRepoPath?: string):
 
 function captureDirtyFiles(repoDir: string): string[] {
   const files = planningDirtyFiles(repoDir);
-  if (!files) throw new ToolArgsError(['Cannot inspect Git status for ' + repoDir + '. Verify the repository path and permissions, then save again.']);
+  if (!files) {
+    throw new Error(`[git-status-unavailable] Cannot inspect Git status for ${repoDir}. Verify the repository path and permissions, then retry.`);
+  }
   return files;
 }
 

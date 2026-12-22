@@ -516,6 +516,52 @@ describe('workflow model', () => {
     expect(taskWaitingOf(blocked, chain, events, null).risk).toContain('plan-revision-required');
   });
 
+  it('routes a formal D revision to the owning session Ask Me with the exact candidate', () => {
+    const state = workflowFixture();
+    const d = { ...state.tasks.get('t_d')!, status: 'blocked' as const };
+    const events = [
+      { seq: 20, chainId: d.chainId, taskId: d.id, kind: 'task/blocked' as const,
+        payload: {
+          reason: 'the approved verification method cannot execute',
+          category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: {
+            code: 'revision-approval-required', owner: 'human-decision',
+            category: 'plan-revision-required',
+            nextAction: 'Review candidate rev-formal-42 in the owning session using Ask Me before resuming D.',
+          },
+        }, author: 'system' as const, at: 20 },
+      { seq: 21, chainId: d.chainId, taskId: d.id, kind: 'task/commented' as const,
+        payload: { body: '[revision-request] candidateId=rev-formal-42; waiting for the owning top-level session to open Ask Me. No approval has been recorded.' },
+        author: 'system' as const, at: 21 },
+    ];
+    const attention = taskAttentionOf(d, events);
+    expect(attention.kind).toBe('human-decision');
+    const decision = taskDecisionOf(d, events, attention, null);
+    expect(decision).toMatchObject({ category: 'd-revision-approval', title: '待批准方法修订' });
+    expect(decision!.fact).toContain('rev-formal-42');
+    expect(decision!.options).toEqual(['在拥有者主会话调用 kanban_approve_tdd_revision(rev-formal-42) 并通过 Ask Me 批准或拒绝']);
+    expect(decision!.options.join(' ')).not.toContain('等待 D 通过受控修订路径');
+  });
+
+  it('keeps environment interruptions with a legal continue action out of business decisions', () => {
+    const state = workflowFixture();
+    const task = { ...state.tasks.get('t_d')!, status: 'interrupted' as const };
+    const chain = state.chains.get(task.chainId)!;
+    const base = buildRuntimeView(state, task);
+    const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+    const runtime = {
+      ...base, v2: true,
+      stop: { code: 'model-unavailable', category: 'environment-unavailable', confidence: 'verified',
+        detail: 'model-unavailable: provider is offline', evidenceRefs: [] } as const,
+      actions: [{ kind: 'continue' as const, target, interruptionId: 'stop-model', noteOptional: true }],
+    };
+    const attention = taskAttentionOf(task, [], runtime);
+    expect(attention).toMatchObject({ kind: 'system', waitingFor: 'system' });
+    expect(taskDecisionOf(task, [], attention, runtime)).toBeNull();
+    expect(taskProgressLabel(task, [], runtime)).toBe('中断');
+    expect(taskWaitingOf(task, chain, [], runtime).nextStep).toContain('可从原卡继续');
+  });
+
   it('turns exhausted GREEN and review budgets into finite-window decisions with visible risk', () => {
     const state = workflowFixture();
     const task = state.tasks.get('t_d')!;
@@ -532,7 +578,7 @@ describe('workflow model', () => {
     expect(greenAttention.kind).toBe('human-decision');
     const green = taskDecisionOf(interrupted, [], greenAttention, greenRuntime);
     expect(green).toMatchObject({ category: 'budget', deadline: null });
-    expect(green!.options).toEqual(['决定是否追加有限的验证失败预算，或收窄范围']);
+    expect(green!.options).toEqual(['在任务卡批准追加有限验证预算，或收窄范围/停止']);
     expect(green!.consequence).toContain('保持中断');
     expect(taskWaitingOf(interrupted, chain, [], greenRuntime).risk).toContain('budget exhausted');
 
@@ -545,6 +591,29 @@ describe('workflow model', () => {
     const rework = taskDecisionOf(interrupted, [], reworkAttention, reworkRuntime);
     expect(rework).toMatchObject({ category: 'rework-limit', deadline: null });
     expect(rework!.fact).toContain('DT 返工次数已达上限');
+  });
+
+  it('surfaces a completed review phase gate as a finite rework-window decision', () => {
+    const state = workflowFixture();
+    const carried = state.tasks.get('t_d')!;
+    const task = { ...carried, assignee: 'dt' as const, mode: 'review-impl' as const, status: 'done' as const };
+    const chain = state.chains.get(task.chainId)!;
+    const target = { kind: 'orchestration' as const, chainId: task.chainId, phase: 'dt' as const };
+    const base = buildRuntimeView(state, task);
+    const runtime = {
+      ...base, v2: true,
+      stop: { code: 'rework-limit' as const, category: 'real-quality-failure' as const,
+        confidence: 'verified' as const, detail: 'DT review lineage exhausted its rework window',
+        evidenceRefs: ['rework-role:dt', 'rework-root:t_d'] },
+      actions: [{ kind: 'continue' as const, target, interruptionId: 'int-rework', noteOptional: true }],
+    };
+    const attention = taskAttentionOf(task, [], runtime);
+    expect(attention).toMatchObject({ kind: 'human-decision', waitingFor: 'human' });
+    const decision = taskDecisionOf(task, [], attention, runtime);
+    expect(decision).toMatchObject({ category: 'rework-limit', title: '返工已达上限' });
+    expect(decision!.options).toEqual(['在任务卡批准新增返工窗口，或停止返工']);
+    expect(taskWaitingOf(task, chain, [], runtime, [task]).waitingFor).toBe('返工窗口审批');
+    expect(chainProgressLabel(chain, [], [task], () => runtime)).toBe('待你决定');
   });
 
   it('aggregates multiple human decisions in one chain and keeps an unrelated sibling blocker in chain progress', () => {

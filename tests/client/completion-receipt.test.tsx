@@ -137,6 +137,47 @@ describe('conversation completion receipt', () => {
     expect(decision.textContent).not.toContain('截止时间');
   });
 
+  it('shows a model-unavailable interruption as system recovery rather than an empty human decision', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+    const identity = { target, roundId: 'round', attemptId: 'attempt', sessionId: task.sessionId };
+    board.tasks.set(task.id, { ...task, status: 'interrupted' });
+    board.runtime.adoptedChains.set(task.chainId, DEFAULT_RUNTIME_POLICY);
+    board.runtime.currentByTarget.set(runtimeTargetKey(target), {
+      target, roundId: 'round', attemptId: 'attempt', interruptionId: 'stop-model',
+    });
+    board.runtime.interruptions.set('stop-model', {
+      id: 'stop-model', identity, target, code: 'model-unavailable', category: 'environment-unavailable',
+      source: 'host', confidence: 'verified', detail: 'model-unavailable: provider offline', evidenceRefs: [],
+    });
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('中断');
+    expect(status.textContent).toContain('model-unavailable: provider offline');
+    expect(status.textContent).not.toContain('待你决定');
+  });
+
+  it('points a formal D revision decision at the owning-session Ask Me candidate', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'blocked' });
+    board.events.push(
+      { seq: 30, chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+        payload: { reason: 'approved method cannot execute', category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: { code: 'revision-approval-required', owner: 'human-decision', category: 'plan-revision-required',
+            nextAction: 'Review candidate rev-receipt-7 in the owning session using Ask Me before resuming D.' } },
+        author: 'system', at: 30 },
+      { seq: 31, chainId: task.chainId, taskId: task.id, kind: 'task/commented',
+        payload: { body: '[revision-request] candidateId=rev-receipt-7; waiting for Ask Me.' }, author: 'system', at: 31 },
+    );
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const decision = screen.getByRole('note', { name: '待你决定' });
+    expect(decision.textContent).toContain('待批准方法修订');
+    expect(decision.textContent).toContain('kanban_approve_tdd_revision(rev-receipt-7)');
+    expect(decision.textContent).not.toContain('等待 D 通过受控修订路径');
+  });
+
   it('shows system-managed waiting as a single dismissible error line', () => {
     const { board, store } = fixture('running');
     const task = board.tasks.get('t_d')!;

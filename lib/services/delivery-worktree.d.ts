@@ -1,5 +1,9 @@
-import type { RuntimeDeliveryAnchor } from '../domain/runtime-execution.js';
+import type { RuntimeDeliveryAnchor, RuntimeDeliveryAnchorInput } from '../domain/runtime-execution.js';
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
+/** Stable digest of the untracked files present when the delivery anchor was first bound. */
+export declare function deliveryAnchorInitialDigest(files: readonly RuntimeDeliveryAnchorInput[]): string;
+/** Return the recorded untracked files that are byte-for-byte unchanged now. */
+export declare function unmodifiedInitialDeliveryFiles(files: readonly RuntimeDeliveryAnchorInput[] | undefined, currentHashes: ReadonlyMap<string, string>): string[];
 export interface ReworkDeliverySource {
     /** The system-recorded source delivery directory. */
     directory: string;

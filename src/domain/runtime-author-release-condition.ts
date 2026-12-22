@@ -1,5 +1,5 @@
 import { canonicalDigest } from './execution-contract.js';
-import { classifyBlockRecovery } from './block-recovery.js';
+import { classifyRecoveryFact } from './block-recovery.js';
 import type {
   RuntimeAuthorDispositionCondition, RuntimeBudgetWindowCondition,
 } from './runtime-execution.js';
@@ -24,6 +24,18 @@ function blockMatches(task: Task, block: KanbanEvent): boolean {
     && task.status === 'blocked' && task.chainId === block.chainId;
 }
 
+/** The signed code is authoritative whenever the persisted block carries one. */
+function blockRecoveryKind(block: KanbanEvent): ReturnType<typeof classifyRecoveryFact> {
+  const fact = block.payload['failureFact'];
+  const code = fact && typeof fact === 'object' && !Array.isArray(fact)
+    ? (fact as Record<string, unknown>)['code'] : undefined;
+  return classifyRecoveryFact(
+    typeof code === 'string' ? code : '',
+    String(block.payload['reason'] ?? ''),
+    block.author,
+  );
+}
+
 /**
  * Validate the persisted facts of an agent-authored release condition.
  *
@@ -42,7 +54,7 @@ export function matchesPersistedAuthorDispositionCondition(
       || condition.kind !== 'runtime-author-disposition-release'
       || !Number.isSafeInteger(condition.checkedAt) || condition.checkedAt <= 0) return false;
     if (!blockMatches(task, block)) return false;
-    if (classifyBlockRecovery(String(block.payload['reason'] ?? ''), block.author) !== 'runtime-author-disposition-release') return false;
+    if (blockRecoveryKind(block) !== 'runtime-author-disposition-release') return false;
     return bindingMatches(block, condition);
   } catch {
     return false;
@@ -67,7 +79,7 @@ export function matchesPersistedBudgetWindowCondition(
       || condition.kind !== 'runtime-budget-window-release'
       || !Number.isSafeInteger(condition.checkedAt) || condition.checkedAt <= 0) return false;
     if (!blockMatches(task, block)) return false;
-    if (classifyBlockRecovery(String(block.payload['reason'] ?? ''), block.author) !== 'runtime-budget-window-release') return false;
+    if (blockRecoveryKind(block) !== 'runtime-budget-window-release') return false;
     return bindingMatches(block, condition);
   } catch {
     return false;
