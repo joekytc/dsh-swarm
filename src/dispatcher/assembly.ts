@@ -29,6 +29,7 @@ import { syncKbLinks } from '../wiki/kb-linkage.js';
 import { reconcileChainPublications } from '../services/contract-publication.js';
 import { inventoryUnavailable, runtimeControlFor } from '../services/runtime-control.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
+import { registerRoleResumeCommands } from './role-resume-command.js';
 import type { AuditEvidence, BoardState } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
@@ -333,7 +334,16 @@ export function registerGlobalRoleGuards(
     };
     const readPreset = (agent: unknown): string => sessionPresetOf(ctx, agent);
     const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
+    let disposeResumeCommands: (() => void) | undefined;
     try {
+      // `/resume` must exist on every live task-role session, including Host-resumed
+      // ones that only mount their preset. This is not a ToolGuard; its cleanup
+      // runs in the same ordered lifecycle before the guards are released.
+      try {
+        disposeResumeCommands = registerRoleResumeCommands({ ctx, kanban });
+      } catch (error) {
+        console.warn('[dsh-swarm] role /resume command wiring failed: ' + String(error));
+      }
       // planning child 身份闸最先注册：命中 standard child + live swarm 父链时复用 swarm 只读硬闸。
       const agents = () => ctx.get('agents') as { get?(id: string): unknown } | undefined;
       registerGuard(buildPlanningChildGuard({
@@ -359,6 +369,7 @@ export function registerGlobalRoleGuards(
         readPreset,
       }));
     } catch (error) {
+      try { disposeResumeCommands?.(); } catch { /* rollback best effort */ }
       const cleanup = disposeRoleGuards(guardDisposers);
       if (cleanup.failed) {
         retainPendingRoleGuardDisposers(ctx.root as object, guardDisposers);
@@ -387,7 +398,13 @@ export function registerGlobalRoleGuards(
         const cleanup = disposeRolePresetResources(nextRegistration.reviewerDisposers);
         if (cleanup.failed) throw new Error('standalone reviewer cleanup failed: ' + String(cleanup.error));
       }, 'preset');
+      registerRoleRuntimeCleanup(ctx, () => {
+        const dispose = disposeResumeCommands;
+        disposeResumeCommands = undefined;
+        dispose?.();
+      }, 'preset');
     } catch (error) {
+      try { disposeResumeCommands?.(); } catch { /* rollback best effort */ }
       const cleanup = disposeRoleGuards(guardDisposers);
       if (cleanup.failed) {
         retainPendingRoleGuardDisposers(ctx.root as object, guardDisposers);

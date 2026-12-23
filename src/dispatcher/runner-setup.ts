@@ -16,7 +16,7 @@ import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { evaluateChecklistLifecycle } from '../services/checklist-lifecycle.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools, isCompletedRoleReadTool } from '../roles/toolsets.js';
+import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools, isCompletedRoleReadTool, isRoleDialogueTool } from '../roles/toolsets.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
@@ -29,8 +29,7 @@ import {
   bindRuntimeIdentity, bindRuntimeToolCall, clearRuntimeToolCall,
   runtimeIdentityForAgent, runtimeIdentityForToolCall,
 } from '../services/runtime-identity-binding.js';
-import { parseRoleRuntimeContinueCommand, parseRoleRuntimeNaturalContinue, userMessageText } from '../services/runtime-user-input.js';
-import { runtimeControlFor } from '../services/runtime-control.js';
+import { installRoleResumeCommand } from './role-resume-command.js';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import { runtimeToolCounterClass } from '../domain/runtime-budget.js';
@@ -223,48 +222,11 @@ export function createTaskSetup(
             const row = message as { source?: { kind?: unknown } };
             return row.source?.kind === 'user';
           });
-          const latestUser = userMessage ? userMessageText(userMessage) : null;
-          const command = latestUser ? parseRoleRuntimeContinueCommand(latestUser) : null;
-          const natural = latestUser ? parseRoleRuntimeNaturalContinue(latestUser) : null;
-          const roleContinue = command ?? natural;
           const taskStatus = boundTask?.status;
           const stop = interruptionId ? state.runtime.interruptions.get(interruptionId) : undefined;
           const matchingStop = stop?.identity && runtimeAttemptKey(stop.identity) === runtimeAttemptKey(identity)
             && boundTask?.chainId === task.chainId && taskStatus === 'interrupted';
           const freshInput = matchingStop && !!userMessage && (attempt?.turn == null || payload.turn > attempt.turn);
-          if (freshInput && roleContinue && interruptionId) {
-            const source = userMessage as { id?: unknown; source?: { kind?: unknown; rpcId?: unknown } } | undefined;
-            const messageId = typeof source?.id === 'string' ? source.id : '';
-            const rpcId = typeof source?.source?.rpcId === 'string' ? source.source.rpcId : '';
-            if (!messageId || !rpcId) throw new Error('[runtime:role-continue-rejected] current user message is missing its session identity');
-            const continueHost = {
-              agents: deps.ctx.get('agents') as never,
-              terminals: deps.ctx.get('terminals') as never,
-              jobs: deps.ctx.get('jobs') as never,
-              subagents: deps.ctx.get('subagents') as never,
-            };
-            const agent = payload.agent;
-            agent.cancel({ kind: 'hook', reason: 'card-local continuation is draining the previous runtime attempt' }, { keepInbox: false });
-            void agent.whenIdle().then(async () => {
-              const result = await runtimeControlFor(deps.kanban).continueFromRoleUser({
-                sessionId, rpcId, messageId, target,
-                expectedInterruptionId: interruptionId,
-                ...(roleContinue.continuationNote === undefined ? {} : { continuationNote: roleContinue.continuationNote }),
-              }, continueHost);
-              if (!result.ok) {
-                await deps.kanban.comment(task.id,
-                  `[runtime:role-continue-rejected] ${result.code}: ${result.detail}`, 'system');
-              }
-            }).catch(async error => {
-              const detail = String(error instanceof Error ? error.message : error);
-              try {
-                await deps.kanban.comment(task.id, `[runtime:role-continue-rejected] ${detail}`, 'system');
-              } catch (commentError) {
-                console.error('[dsh-swarm][runtime-role-continue] ' + detail + '; comment failed: ' + String(commentError));
-              }
-            });
-            return { kind: 'reject' };
-          }
           // A user conversation can span multiple model steps, but never opens an execution attempt.
           if (matchingStop && interruptionId && (freshInput || (pausedChat?.turn === payload.turn
             && pausedChat.interruptionId === interruptionId && pausedChat.attemptKey === runtimeAttemptKey(identity)))) {
@@ -275,7 +237,7 @@ export function createTaskSetup(
             kind: 'hook', reason: taskStatus === 'done' || taskStatus === 'archived'
               ? '本卡已完成，请查看完成回执或看板。'
               : taskStatus === 'interrupted' && interruptionId
-                ? '本轮执行已结束；继续执行请使用本卡看板的「继续」。'
+                ? '本轮执行已结束；继续执行请在本会话输入 /resume。'
                 : '本轮执行已结束，请查看看板上的任务状态。',
           }, { keepInbox: false });
           throw new Error('[runtime:terminal-attempt] runtime attempt is terminal; continue in this role card to open a new attempt');
@@ -321,8 +283,8 @@ export function createTaskSetup(
           && pausedChat.attemptKey === runtimeAttemptKey(identity)
           && pausedChat.interruptionId === completedState.runtime.currentByTarget.get(runtimeTargetKey(identity.target))?.interruptionId;
         if (completedTask?.chainId === task.chainId && (chatting || completedTask.status === 'done' || completedTask.status === 'archived')) {
-          if (!isCompletedRoleReadTool(execution.name)) throw new Error(chatting
-            ? '任务已中断，当前仅可查询和对话。请在看板点击「继续」恢复执行。'
+          if (!isCompletedRoleReadTool(execution.name) && !isRoleDialogueTool(execution.name)) throw new Error(chatting
+            ? '任务已中断，当前仅可查询和对话。请在本会话输入 /resume 恢复执行。'
             : '任务已完成，当前角色会话不能修改任务或执行写操作。');
           const denial = buildCompletedRoleSessionGuard(deps.kanban)({ name: execution.name, arguments: execution.arguments, agent: executionAgent });
           if (denial) throw new Error(denial);
@@ -552,6 +514,9 @@ export function createTaskSetup(
       }
     }
     if (agent) markRoleComposition(agent, { role: task.assignee, taskId: task.id });
+    if (agent) {
+      installRoleResumeCommand({ agentCtx, agent, taskId: task.id, kanban: deps.kanban, ctx: deps.ctx });
+    }
     // Register after the preset mount, which can supply prompt sections for this scope.
     if (agent) await roleContractFallbackFor(agent, task.assignee);
     // D(execute) 注入 git 凭据（repo-local http extraheader，GitLab glpat-* 用 oauth2 basic）。

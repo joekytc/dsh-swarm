@@ -26,11 +26,13 @@ export interface RuntimeIdentity {
 /** Pure receipt created by a trusted control adapter; never accepted from tool arguments. */
 export interface RuntimeControlReceipt {
     controlId: string;
-    origin: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+    origin: 'board' | 'main-user' | 'role-user' | 'role-command' | 'blocked-disposition';
     action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime' | 'release-waived-gate';
     ownerSessionId: string;
-    messageId: string;
+    messageId?: string;
     rpcId?: string;
+    /** Host-minted slash-command execution id for a bound role task session. */
+    commandId?: string;
     /** Idempotency key of the persisted continuation request. */
     requestId?: string;
     target: RuntimeTarget;
@@ -339,7 +341,7 @@ export interface RuntimeContinueReceipt {
     target: RuntimeTarget;
     expectedInterruptionId: string;
     controlRef: string;
-    sourceKind: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+    sourceKind: 'board' | 'main-user' | 'role-user' | 'role-command' | 'blocked-disposition';
     roundId: string | null;
     qualityScope: string[];
     continuationNote?: string;

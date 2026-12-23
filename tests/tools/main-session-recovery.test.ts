@@ -53,22 +53,29 @@ describe('main-session runtime recovery evidence', () => {
     expect(evidence.resolve('owner', 'child-17', 'kanban_continue')).toBeNull();
   });
 
-  it('accepts the card-local short continue command', () => {
-    expect(parseRoleRuntimeContinueCommand('/kanban-continue')).toEqual({});
-    expect(parseRoleRuntimeContinueCommand('/kanban-continue\nNOTE: 已修复，继续本卡'))
-      .toEqual({ continuationNote: '已修复，继续本卡' });
-    expect(parseRoleRuntimeContinueCommand('/kanban-continue ch_1 task t_1 interruption i_1'))
-      .toEqual({});
-    expect(parseRoleRuntimeContinueCommand('继续')).toBeNull();
-  });
-
-  it('accepts a narrow card-local natural-language continue request', () => {
-    for (const text of ['继续', '请继续本卡', '帮我继续修一下', '接着跑', '修复好了，请继续', '服务恢复了，继续']) {
-      expect(parseRoleRuntimeNaturalContinue(text), text).not.toBeNull();
+  it('retires the card-local text continue entry points', () => {
+    for (const line of [
+      '/kanban-continue',
+      '/kanban-continue\nNOTE: 已修复，继续本卡',
+      '/kanban-continue ch_1 task t_1 interruption i_1',
+      '继续',
+    ]) {
+      expect(parseRoleRuntimeContinueCommand(line), line).toBeNull();
     }
-    for (const text of ['为什么停了？', '继续吗？', '继续别的事', '请重新派一张卡']) {
+    for (const text of ['继续', '请继续本卡', '帮我继续修一下', '接着跑', '修复好了，请继续', '服务恢复了，继续']) {
       expect(parseRoleRuntimeNaturalContinue(text), text).toBeNull();
     }
+    const evidence = new RuntimeUserInputEvidence();
+    evidence.observe('owner', {
+      type: 'user/message', seq: 12,
+      data: { id: 'msg-12', role: 'user', source: { kind: 'user', rpcId: 'rpc-12' }, content: [{ type: 'text', text: '继续' }] },
+    });
+    evidence.observe('owner', {
+      type: 'tool/call', seq: 16,
+      data: { turn: 7, step: 2, callId: 'call-16', name: 'kanban_continue', arguments: '{}' },
+    });
+    expect(evidence.resolve('owner', 'call-16', 'kanban_continue')).toBeNull();
+    expect(evidence.resolveNaturalMessage('owner', 'call-16', 'kanban_continue')).toBeNull();
   });
 
   it('rejects a user message without an RPC identity', () => {

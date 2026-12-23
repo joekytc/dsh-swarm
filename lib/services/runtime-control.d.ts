@@ -5,6 +5,16 @@ import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 import type { Actor } from '../domain/permissions.js';
 import type { KanbanEvent } from '../domain/types.js';
+export type RoleResumeCommandResult = {
+    ok: true;
+    kind: 'continued' | 'unblocked';
+    roundId: string;
+    delivery: 'dispatch' | 'adopt-live-input' | 'already-active';
+} | {
+    ok: false;
+    code: string;
+    detail: string;
+};
 export type RevisionApprovalControlResult = {
     ok: true;
     control: RuntimeBlockedDispositionControl;
@@ -41,6 +51,7 @@ export type RotateSessionResult = {
 export declare class RuntimeControlService {
     private readonly kanban;
     private readonly continuationFlights;
+    private readonly roleResumeFlights;
     /** Optional session storage root; production uses the DSH default. */
     sessionsRoot?: string;
     /** Optional working directory hint used to locate the session storage bucket. */
@@ -88,15 +99,24 @@ export declare class RuntimeControlService {
     }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult>;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
-    continueFromRoleUser(input: {
+    /** The retired natural-language role entry is fail-closed; use the scoped /resume command. */
+    continueFromRoleUser(_input: unknown, _host?: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
+    /**
+     * Apply one host-minted `/resume [description]` command to its bound card.
+     *
+     * Target, current interruption and block epoch are derived from persisted
+     * state. Interrupted cards use the same Host-quiescence continue gate as the
+     * board; blocked cards use the same condition-checked disposition as the
+     * board. The deterministic requestId (`role-command:<session>:<commandId>`)
+     * makes both paths idempotent and replayable after restart.
+     */
+    resumeFromRoleCommand(input: {
         sessionId: string;
-        rpcId: string;
-        messageId: string;
-        target: RuntimeTarget;
-        expectedInterruptionId: string;
+        taskId: string;
+        commandId: string;
         continuationNote?: string;
-    }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
-    private continueFromRoleUserOnce;
+    }, host: RuntimeQuiescenceHost): Promise<RoleResumeCommandResult>;
+    private resumeFromRoleCommandOnce;
     private continueFromMainUserOnce;
     /**
      * Stop the previous Host activity before a new round may open.
@@ -119,6 +139,7 @@ export declare class RuntimeControlService {
     prepareRevisionApproval(candidateIdInput: string, approval: ApprovalReceipt, host: RuntimeQuiescenceHost): Promise<RevisionApprovalControlResult>;
     private continueWithAuthority;
     private withContinuationFlight;
+    private withRoleResumeFlight;
 }
 /** One control adapter per KanbanService keeps the private authority registry stable across routes. */
 export declare function runtimeControlFor(kanban: KanbanService): RuntimeControlService;

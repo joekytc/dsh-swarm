@@ -1725,7 +1725,7 @@ function restrictionToolsFor(
 const D_VISIBLE = [
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
   'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
-  'skill', 'office_render', 'office_convert', 'office_recalculate',
+  'skill', 'office_render', 'office_convert', 'office_recalculate', 'ask_user_question',
   // 自有层工具：即使出现在继承面，也不得写入 allow
   'wiki_read', 'wiki_search', 'kanban_show', 'spec_card_view',
   'mcp__tapd__get_stories_or_tasks', 'mcp__tapd__update_story_or_task',
@@ -1745,7 +1745,7 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     expect(result.names).toEqual(expect.arrayContaining([
       'bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write',
       'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
-      'skill', 'office_render', 'office_convert', 'office_recalculate',
+      'skill', 'office_render', 'office_convert', 'office_recalculate', 'ask_user_question',
     ]));
     // 自有层由 installRoleTools 注册，实际仍可见（allow ∪ own layer）
     const ownLayer = await registeredFor('d');
@@ -1786,6 +1786,38 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     const warn = vi.fn();
     expect(applyRoleToolRestriction({ tools: {} } as never, 'd', { warn })).toEqual({ mode: 'none', names: [] });
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+  it('D keeps ask_user_question; other roles keep it out of their allowlist', () => {
+    const dHarness = restrictionToolsFor(D_VISIBLE);
+    expect(applyRoleToolRestriction(dHarness.ctx as never, 'd').names).toContain('ask_user_question');
+    for (const role of ['p', 'pt', 'dt', 'w'] as const) {
+      const harness = restrictionToolsFor([
+        'read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search', 'ask_user_question',
+        'skill', 'office_render', 'office_convert', 'office_recalculate',
+      ]);
+      const result = applyRoleToolRestriction(harness.ctx as never, role);
+      expect(result.names, role).not.toContain('ask_user_question');
+    }
+  });
+  it('completed/blocked/interrupted role guidance points to /resume while keeping reads open', () => {
+    const task = { id: 't_1', chainId: 'ch_1', assignee: 'd', mode: 'execute', status: 'interrupted' as string };
+    const state = {
+      tasks: new Map([[task.id, task]]),
+      chains: new Map([['ch_1', { id: 'ch_1', executionContractVersion: 2, workspaceDir: '/ws' }]]),
+      runtime: { deliveryAnchors: new Map() },
+    };
+    const kanban = { snapshotSync: () => state } as never;
+    const guard = buildCompletedRoleSessionGuard(kanban);
+    const agent = { id: 'kbn-t_1', session: { header: { id: 'kbn-t_1', cwd: '/ws' } } };
+    expect(guard({ name: 'bash', arguments: {}, agent })).toContain('/resume');
+    expect(guard({ name: 'kanban_show', arguments: {}, agent })).toBeUndefined();
+    task.status = 'blocked';
+    expect(guard({ name: 'bash', arguments: {}, agent })).toContain('/resume');
+    expect(guard({ name: 'ask_user_question', arguments: {}, agent })).toBeUndefined();
+    expect(guard({ name: 'kanban_comment', arguments: { taskId: 't_1' }, agent })).toBeUndefined();
+    task.status = 'done';
+    expect(guard({ name: 'bash', arguments: {}, agent })).toContain('任务已完成');
+    expect(guard({ name: 'ask_user_question', arguments: {}, agent })).toContain('任务已完成');
   });
 });
 

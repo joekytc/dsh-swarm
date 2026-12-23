@@ -50,6 +50,7 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     runtimeIdentity?: RuntimeIdentity;
 }): Promise<void>;
 export declare function isCompletedRoleReadTool(name: string): boolean;
+export declare function isRoleDialogueTool(name: string): boolean;
 /** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
  *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */
 export declare function applyRoleToolRestriction(agentCtx: unknown, role: Role, opts?: RoleToolRestrictionOptions): {

@@ -124,7 +124,9 @@ function replayContinueResult(
   return { ok: true, roundId: prior.roundId, delivery: 'already-active' };
 }
 
-function continuationPreflight(service: KanbanService, target: RuntimeTarget): ContinueRuntimeResult | undefined {
+type ContinueRuntimeFailure = Extract<ContinueRuntimeResult, { ok: false }>;
+
+function continuationPreflight(service: KanbanService, target: RuntimeTarget): ContinueRuntimeFailure | undefined {
   const state = service.snapshotSync();
   const chain = state.chains.get(target.chainId);
   if (!chain) return { ok: false, code: 'unavailable', detail: 'runtime target chain is unavailable' };
@@ -155,7 +157,7 @@ function continuationPreflight(service: KanbanService, target: RuntimeTarget): C
   return undefined;
 }
 
-function roleUserContinuationPreflight(service: KanbanService, target: RuntimeTarget, sessionId: string): ContinueRuntimeResult | undefined {
+function roleContinuationPreflight(service: KanbanService, target: RuntimeTarget, sessionId: string): ContinueRuntimeFailure | undefined {
   if (target.kind !== 'task') {
     return { ok: false, code: 'permission-denied', detail: 'card-local continuation is task-scoped only' };
   }
@@ -169,6 +171,10 @@ function roleUserContinuationPreflight(service: KanbanService, target: RuntimeTa
   }
   return continuationPreflight(service, target);
 }
+
+export type RoleResumeCommandResult =
+  | { ok: true; kind: 'continued' | 'unblocked'; roundId: string; delivery: 'dispatch' | 'adopt-live-input' | 'already-active' }
+  | { ok: false; code: string; detail: string };
 
 export type RevisionApprovalControlResult =
   | { ok: true; control: RuntimeBlockedDispositionControl }
@@ -233,6 +239,7 @@ async function verifyHostQuiescence(
 export class RuntimeControlService {
   private readonly kanban: KanbanService;
   private readonly continuationFlights = new Map<string, { digest: string; promise: Promise<ContinueRuntimeResult> }>();
+  private readonly roleResumeFlights = new Map<string, { digest: string; promise: Promise<RoleResumeCommandResult> }>();
   /** Optional session storage root; production uses the DSH default. */
   sessionsRoot?: string;
   /** Optional working directory hint used to locate the session storage bucket. */
@@ -507,83 +514,165 @@ export class RuntimeControlService {
     return this.withContinuationFlight(`main-user:${rpcId}`, digest, () => this.continueFromMainUserOnce(proof, host));
   }
 
-  continueFromRoleUser(input: {
-    sessionId: string;
-    rpcId: string;
-    messageId: string;
-    target: RuntimeTarget;
-    expectedInterruptionId: string;
-    continuationNote?: string;
-  }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
-    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : '';
-    const rpcId = typeof input?.rpcId === 'string' ? input.rpcId.trim() : '';
-    const messageId = typeof input?.messageId === 'string' ? input.messageId.trim() : '';
-    if (!sessionId || !rpcId || !messageId || !input?.expectedInterruptionId?.trim()) {
-      return Promise.resolve({ ok: false, code: 'permission-denied', detail: 'card-local user message evidence is required' });
-    }
-    const digest = canonicalDigest({
-      sessionId, rpcId, messageId, target: input.target,
-      expectedInterruptionId: input.expectedInterruptionId,
-      continuationNote: input.continuationNote ?? '',
+  /** The retired natural-language role entry is fail-closed; use the scoped /resume command. */
+  continueFromRoleUser(
+    _input: unknown,
+    _host?: RuntimeQuiescenceHost,
+  ): Promise<ContinueRuntimeResult> {
+    return Promise.resolve({
+      ok: false,
+      code: 'permission-denied',
+      detail: 'role natural-language continuation is retired; use the scoped /resume command in the task session',
     });
-    return this.withContinuationFlight(`role-user:${sessionId}:${rpcId}`, digest,
-      () => this.continueFromRoleUserOnce({ ...input, sessionId, rpcId, messageId }, host));
   }
 
-  private async continueFromRoleUserOnce(input: {
+  /**
+   * Apply one host-minted `/resume [description]` command to its bound card.
+   *
+   * Target, current interruption and block epoch are derived from persisted
+   * state. Interrupted cards use the same Host-quiescence continue gate as the
+   * board; blocked cards use the same condition-checked disposition as the
+   * board. The deterministic requestId (`role-command:<session>:<commandId>`)
+   * makes both paths idempotent and replayable after restart.
+   */
+  resumeFromRoleCommand(input: {
     sessionId: string;
-    rpcId: string;
-    messageId: string;
-    target: RuntimeTarget;
-    expectedInterruptionId: string;
+    taskId: string;
+    commandId: string;
     continuationNote?: string;
-  }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
-    const { sessionId, rpcId, messageId } = input;
-    let target: ReturnType<typeof validateRuntimeTarget>;
-    try { target = validateRuntimeTarget(input.target); }
-    catch (error) {
-      return { ok: false, code: 'ambiguous-target', detail: String(error instanceof Error ? error.message : error) };
+  }, host: RuntimeQuiescenceHost): Promise<RoleResumeCommandResult> {
+    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : '';
+    const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : '';
+    const commandId = typeof input?.commandId === 'string' ? input.commandId.trim() : '';
+    if (!sessionId || !taskId || !commandId) {
+      return Promise.resolve({
+        ok: false, code: 'permission-denied',
+        detail: 'role /resume requires the bound session, task, and host command id',
+      });
     }
-    const requestId = `role-user:${rpcId}:${messageId}`;
-    const controlRef = `role-user:${rpcId}:${messageId}:${input.expectedInterruptionId}`;
+    if (input.continuationNote !== undefined && typeof input.continuationNote !== 'string') {
+      return Promise.resolve({ ok: false, code: 'ambiguous-target', detail: 'continuationNote must be text' });
+    }
+    const note = typeof input.continuationNote === 'string' && input.continuationNote.trim().length > 0
+      ? input.continuationNote.trim() : undefined;
+    const digest = canonicalDigest({ sessionId, taskId, commandId, continuationNote: note ?? '' });
+    return this.withRoleResumeFlight(`role-command:${sessionId}:${commandId}`, digest,
+      () => this.resumeFromRoleCommandOnce({ sessionId, taskId, commandId, ...(note === undefined ? {} : { continuationNote: note }) }, host));
+  }
+
+  private async resumeFromRoleCommandOnce(input: {
+    sessionId: string;
+    taskId: string;
+    commandId: string;
+    continuationNote?: string;
+  }, host: RuntimeQuiescenceHost): Promise<RoleResumeCommandResult> {
+    const note = input.continuationNote;
     const state = this.kanban.snapshotSync();
-    const replay = replayContinueResult({
-      requestId,
-      target,
-      expectedInterruptionId: input.expectedInterruptionId,
-      ...(input.continuationNote === undefined ? {} : { continuationNote: input.continuationNote }),
-    }, state.runtime.continueReceipts.get(requestId), 'role-user', controlRef);
-    if (replay) return replay;
-    const preflight = roleUserContinuationPreflight(this.kanban, target, sessionId);
-    if (preflight) return preflight;
-    const interruption = state.runtime.interruptions.get(input.expectedInterruptionId);
-    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) {
-      return { ok: false, code: 'stale-interruption', detail: 'the persisted interruption does not match the requested target' };
+    const task = state.tasks.get(input.taskId);
+    if (!task) return { ok: false, code: 'unavailable', detail: 'runtime task is unavailable' };
+    if (task.sessionId !== input.sessionId && task.resumeSessionId !== input.sessionId) {
+      return { ok: false, code: 'permission-denied', detail: 'role /resume requires the bound task session' };
     }
-    if (interruption.identity && interruption.identity.sessionId !== sessionId) {
+    const target: RuntimeTarget = { kind: 'task', chainId: task.chainId, taskId: task.id };
+    const requestId = `role-command:${input.sessionId}:${input.commandId}`;
+    const controlId = requestId;
+
+    const priorContinue = state.runtime.continueReceipts.get(requestId);
+    if (priorContinue) {
+      const replay = replayContinueResult({
+        requestId, target,
+        expectedInterruptionId: priorContinue.expectedInterruptionId,
+        ...(note === undefined ? {} : { continuationNote: note }),
+      }, priorContinue, 'role-command', controlId);
+      if (replay) {
+        return replay.ok
+          ? { ok: true, kind: 'continued', roundId: replay.roundId, delivery: 'already-active' }
+          : { ok: false, code: replay.code, detail: replay.detail };
+      }
+    }
+    const priorBlockedEvent = state.events.find(event => event.kind === 'task/unblocked'
+      && event.taskId === task.id && event.chainId === task.chainId
+      && isRecord(event.payload['runtimeDisposition'])
+      && event.payload['runtimeDisposition']['requestId'] === requestId);
+    if (priorBlockedEvent && isRecord(priorBlockedEvent.payload['runtimeDisposition'])) {
+      const prior = priorBlockedEvent.payload['runtimeDisposition'] as Record<string, unknown>;
+      const priorTarget = isRecord(prior['target']) ? prior['target'] : null;
+      if (priorTarget?.['kind'] !== 'task' || priorTarget['chainId'] !== target.chainId
+        || priorTarget['taskId'] !== target.taskId
+        || prior['reason'] !== (note ?? '通过 /resume 请求恢复任务')
+        || prior['peerId'] !== `role-command:${input.sessionId}`
+        || typeof prior['roundId'] !== 'string' || !prior['roundId'].trim()) {
+        return { ok: false, code: 'permission-denied', detail: 'requestId is already bound to a different blocked disposition' };
+      }
+      return { ok: true, kind: 'unblocked', roundId: prior['roundId'], delivery: 'already-active' };
+    }
+    if (task.status === 'blocked') {
+      const blockEvent = [...state.events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+      const blockEpoch = blockEvent && isRecord(blockEvent.payload['blockEpoch'])
+        ? blockEvent.payload['blockEpoch'] as Record<string, unknown> : undefined;
+      const expectedBlockEpochId = typeof blockEpoch?.['id'] === 'string' ? blockEpoch['id'] : '';
+      if (!expectedBlockEpochId) {
+        return { ok: false, code: 'unavailable', detail: 'blocked task has no verified V2 block epoch; /resume cannot release it' };
+      }
+      const disposition = await this.applyBlockedDispositionFromBoard({
+        requestId,
+        taskId: task.id,
+        expectedBlockEpochId,
+        disposition: 'continue',
+        reason: note ?? '通过 /resume 请求恢复任务',
+      }, `role-command:${input.sessionId}`, host);
+      if (!disposition.ok) return { ok: false, code: disposition.code, detail: disposition.detail };
+      return {
+        ok: true, kind: 'unblocked', roundId: disposition.roundId,
+        delivery: 'dispatch',
+      };
+    }
+    if (task.status !== 'interrupted') {
+      const terminal = task.status === 'done' || task.status === 'archived';
+      return {
+        ok: false,
+        code: terminal ? 'terminal-target' : 'unavailable',
+        detail: terminal
+          ? `task is ${task.status}`
+          : `task is ${task.status}; /resume only continues interrupted or blocked tasks`,
+      };
+    }
+    const preflight = roleContinuationPreflight(this.kanban, target, input.sessionId);
+    if (preflight) return { ok: false, code: preflight.code, detail: preflight.detail };
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    const interruptionId = current?.interruptionId;
+    if (!interruptionId) {
+      return { ok: false, code: 'stale-interruption', detail: 'the interrupted task has no current runtime interruption' };
+    }
+    const interruption = state.runtime.interruptions.get(interruptionId);
+    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) {
+      return { ok: false, code: 'stale-interruption', detail: 'the persisted interruption does not match the requested task' };
+    }
+    if (interruption.identity && interruption.identity.sessionId !== input.sessionId) {
       return { ok: false, code: 'permission-denied', detail: 'interrupted attempt belongs to another session' };
     }
+    const quiescence = await this.quiesceForContinuation(target, interruption.id, host);
+    if (!quiescence.ok) return { ok: false, code: quiescence.code, detail: quiescence.detail };
     const replayInput: ContinueRuntimeInput = {
       requestId,
       target,
       expectedInterruptionId: interruption.id,
-      ...(input.continuationNote === undefined ? {} : { continuationNote: input.continuationNote }),
+      ...(note === undefined ? {} : { continuationNote: note }),
     };
-    const quiescence = await this.quiesceForContinuation(target, interruption.id, host);
-    if (!quiescence.ok) return quiescence;
-    return this.continueWithAuthority(replayInput, Object.freeze({
-      controlId: controlRef,
-      origin: 'role-user' as const,
+    const continued = await this.continueWithAuthority(replayInput, Object.freeze({
+      controlId,
+      origin: 'role-command' as const,
       action: 'continue-runtime' as const,
-      ownerSessionId: sessionId,
-      messageId,
-      rpcId,
+      ownerSessionId: input.sessionId,
+      commandId: input.commandId,
       target,
       expectedInterruptionId: interruption.id,
       qualityScope: this.kanban.runtimeQualityScopeForInterruption(target, interruption.id),
       quiescence: quiescence.evidence,
       [VERIFIED_RUNTIME_CONTROL]: true as const,
     }) satisfies VerifiedRuntimeControl);
+    if (!continued.ok) return { ok: false, code: continued.code, detail: continued.detail };
+    return { ok: true, kind: 'continued', roundId: continued.roundId, delivery: continued.delivery };
   }
 
   private async continueFromMainUserOnce(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
@@ -1056,6 +1145,33 @@ export class RuntimeControlService {
     );
     flight = { digest, promise };
     this.continuationFlights.set(key, flight);
+    return promise;
+  }
+
+  private withRoleResumeFlight(
+    key: string,
+    digest: string,
+    run: () => Promise<RoleResumeCommandResult>,
+  ): Promise<RoleResumeCommandResult> {
+    const existing = this.roleResumeFlights.get(key);
+    if (existing) {
+      return existing.digest === digest
+        ? existing.promise
+        : Promise.resolve({ ok: false, code: 'permission-denied', detail: 'commandId is already bound to a different /resume request' });
+    }
+    let flight: { digest: string; promise: Promise<RoleResumeCommandResult> };
+    const promise = run().then(
+      result => {
+        if (this.roleResumeFlights.get(key) === flight) this.roleResumeFlights.delete(key);
+        return result;
+      },
+      error => {
+        if (this.roleResumeFlights.get(key) === flight) this.roleResumeFlights.delete(key);
+        throw error;
+      },
+    );
+    flight = { digest, promise };
+    this.roleResumeFlights.set(key, flight);
     return promise;
   }
 }

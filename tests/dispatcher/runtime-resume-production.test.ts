@@ -47,6 +47,18 @@ async function runtimeSetup() {
   };
   const handlers = new Map<string, unknown>();
   const hostServices = new Map<string, unknown>();
+  const commands = new Map<string, {
+    definitionId?: string; name: string; description: string; input?: { hint?: string };
+    handler: (invocation: unknown) => unknown;
+  }>();
+  hostServices.set('commands', {
+    register(definition: { name: string } & Record<string, unknown>) {
+      if (commands.has(definition.name)) throw new Error('command already registered: ' + definition.name);
+      commands.set(definition.name, definition as never);
+      return () => commands.delete(definition.name);
+    },
+    find(_agent: unknown, name: string) { return commands.get(name); },
+  });
   const agentCtx = {
     tools: toolRegistry,
     get(name: string) { return name === 'tools' ? toolRegistry : hostServices.get(name); },
@@ -70,8 +82,9 @@ async function runtimeSetup() {
   const agent = {
     id: identity.sessionId,
     status: 'idle' as 'idle' | 'running',
+    cancelCount: 0,
     session: { header: { id: identity.sessionId }, seq: 18, append() {} },
-    cancel() { this.status = 'idle'; },
+    cancel() { this.cancelCount += 1; this.status = 'idle'; },
     whenIdle: async () => undefined,
   };
   await setup(agentCtx as never, agent as never);
@@ -80,7 +93,7 @@ async function runtimeSetup() {
   return {
     service, task, identity, agent,
     preStep: preStep as (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>,
-    agentCtx, handlers, hostServices,
+    agentCtx, handlers, hostServices, commands,
   };
 }
 
@@ -253,11 +266,54 @@ describe('runtime pre-step activation', () => {
     expect(denied).not.toHaveBeenCalled();
   });
 
-  it('continues the interrupted task from natural language in its own card session', async () => {
+  it('does not continue an interrupted task from natural language; /resume is the only role entry', async () => {
     const runtime = await runtimeSetup();
     const interruptionId = 'card-local-natural-continue';
     await runtime.service.interruptRuntime(runtime.identity, {
       id: interruptionId,
+      identity: runtime.identity,
+      target: runtime.identity.target,
+      code: 'runtime-unavailable',
+      category: 'environment-unavailable',
+      source: 'gate',
+      confidence: 'verified',
+      detail: 'trusted lint adapter unavailable',
+      evidenceRefs: [],
+    });
+    const userMessage = {
+      id: 'role-user-message',
+      role: 'user',
+      source: { kind: 'user', rpcId: 'role-user-rpc' },
+      content: [{ type: 'text', text: '服务已恢复，请继续本卡' }],
+    };
+
+    const decision = await runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [userMessage],
+    }, async () => ({ kind: 'enter', messages: [] }));
+    expect(decision).toEqual({ kind: 'enter', messages: [] });
+    const state = runtime.service.snapshotSync();
+    expect(state.tasks.get(runtime.task.id)?.status).toBe('interrupted');
+    expect(state.runtime.continueReceipts.size).toBe(0);
+    expect(state.runtime.rounds.size).toBe(1);
+    expect(runtime.agent.cancelCount).toBe(0);
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const next = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    await expect(execute({
+      name: 'bash', callId: 'chat-write', arguments: {}, signal: new AbortController().signal, agent: runtime.agent,
+    }, next)).rejects.toThrow(/\/resume/);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('continues the interrupted task through the scoped /resume command and opens the next round', async () => {
+    const runtime = await runtimeSetup();
+    const command = runtime.commands.get('resume');
+    expect(command).toMatchObject({
+      definitionId: 'dsh-swarm/resume:v1', name: 'resume', input: { hint: '[描述]' },
+    });
+    expect(command?.description).toContain('中断');
+    expect(command?.description).toContain('阻塞');
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: 'card-local-command-resume',
       identity: runtime.identity,
       target: runtime.identity.target,
       code: 'runtime-unavailable',
@@ -275,30 +331,47 @@ describe('runtime pre-step activation', () => {
     runtime.hostServices.set('terminals', { list: () => [], kill: async () => true, hasOwnerActivity: () => false });
     runtime.hostServices.set('jobs', { list: () => [], kill: () => 'already-finished', wait: async () => ({ status: 'completed' }) });
     runtime.hostServices.set('subagents', { listDescendants: async () => [] });
-    const userMessage = {
-      id: 'role-user-message',
-      role: 'user',
-      source: { kind: 'user', rpcId: 'role-user-rpc' },
-      content: [{ type: 'text', text: '服务已恢复，请继续本卡' }],
-    };
 
-    const decision = await runtime.preStep({
-      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [userMessage],
-    }, async () => ({ kind: 'enter', messages: [] }));
-    await new Promise<void>(resolve => setImmediate(resolve));
+    const rejected = await command!.handler({
+      commandId: '', agent: runtime.agent, rawInput: '服务已恢复，请继续本卡', signal: new AbortController().signal,
+    }) as { kind: string; text?: string };
+    expect(rejected.kind).toBe('error');
+    expect(rejected.text).toContain('/resume 缺少宿主');
+    expect(runtime.service.snapshotSync().tasks.get(runtime.task.id)?.status).toBe('interrupted');
 
-    expect(decision).toEqual({ kind: 'reject' });
-    expect(runtime.agent.cancel).toBeDefined();
+    const unbound = await command!.handler({
+      commandId: 'cmd-unbound', agent: { id: 'another-session', session: { header: { id: 'another-session' } } },
+      rawInput: '', signal: new AbortController().signal,
+    }) as { kind: string; text?: string };
+    expect(unbound).toMatchObject({ kind: 'error' });
+    expect(unbound.text).toContain('permission-denied');
+    expect(runtime.service.snapshotSync().tasks.get(runtime.task.id)?.status).toBe('interrupted');
+
+    const outcome = await command!.handler({
+      commandId: 'cmd-card-resume-1', agent: runtime.agent, rawInput: ' 服务已恢复，请继续本卡', signal: new AbortController().signal,
+    }) as { kind: string; text?: string };
+    expect(outcome.kind).toBe('success');
+    expect(outcome.text).toContain('恢复轮次');
     const state = runtime.service.snapshotSync();
     expect(state.tasks.get(runtime.task.id)?.status).toBe('ready');
+    expect(runtime.agent.cancelCount).toBe(1);
+    const round = [...state.runtime.rounds.values()].find(entry =>
+      entry.target.kind === 'task' && entry.target.taskId === runtime.task.id && entry.cause === 'continue');
+    expect(round).toBeTruthy();
+    const current = state.runtime.currentByTarget.get(JSON.stringify(['task', runtime.task.chainId, runtime.task.id]));
+    expect(current).toMatchObject({ roundId: round!.id, attemptId: null, interruptionId: null });
     expect([...state.runtime.continueReceipts.values()]).toContainEqual(expect.objectContaining({
-      sourceKind: 'role-user',
-      expectedInterruptionId: interruptionId,
+      requestId: 'role-command:' + runtime.identity.sessionId + ':cmd-card-resume-1',
+      sourceKind: 'role-command',
+      expectedInterruptionId: 'card-local-command-resume',
       continuationNote: '服务已恢复，请继续本卡',
+      roundId: round!.id,
     }));
-    expect([...state.runtime.rounds.values()].some(round =>
-      round.target.kind === 'task' && round.target.taskId === runtime.task.id && round.cause === 'continue',
-    )).toBe(true);
+    // The new round is usable by the dispatcher and does not fabricate an attempt.
+    expect(current?.attemptId).toBeNull();
+    const nextAttempt = await runtime.service.reserveRuntimeAttempt(runtime.identity.target, round!.id);
+    expect(nextAttempt).toMatchObject({ roundId: round!.id });
+    expect(nextAttempt.sessionId).toBe(runtime.identity.sessionId);
   });
 
   it('binds a live Agent to the current attempt and preserves late result identity across recovery', async () => {

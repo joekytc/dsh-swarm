@@ -299,7 +299,7 @@ async function handleLimit(
   throw new Error(
     `${toolLimitMessage} 本次调用未执行。${previousError}\n${outcome.message}${sessionGuide ? `\n${sessionGuide}` : ''}\n`
     + (outcome.blocked
-      ? '请用 kanban_comment 向用户转述上述真实错误和修正字段/操作，再等待任务级恢复。'
+      ? '请用 kanban_comment 向用户转述上述真实错误和修正字段/操作，再等待任务级恢复（用户可在本卡会话输入 /resume 附描述恢复）。'
       : '停止原样重试；按上述真实错误修正参数，或将原因和所需操作转告用户。'),
   );
 }
@@ -349,7 +349,7 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
           throw new Error(
             `当前任务 ${sessionCalls.blockedTask.taskId} 已因工具调用超限暂停：${sessionCalls.blockedTask.reason}`
             + `\n${toolName} 本次未执行。`
-            + '请用 kanban_comment 向用户转述真实错误和所需操作，然后等待任务级恢复。',
+            + '请用 kanban_comment 向用户转述真实错误和所需操作，然后等待任务级恢复（用户可在本卡会话输入 /resume 附描述恢复）。',
           );
         }
         toolCalls = callsFor(sessionCalls, toolName);

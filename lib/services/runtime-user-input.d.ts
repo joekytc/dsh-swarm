@@ -24,10 +24,12 @@ export interface RuntimeUserMessageProof {
 }
 /** Only a complete, explicit command in the current user RPC can authorize recovery. */
 export declare function parseRuntimeContinueCommand(text: string): RuntimeContinueCommand | null;
-export declare function parseRoleRuntimeContinueCommand(text: string): {
+/** Retired: role task sessions resume through the scoped `/resume` command instead. */
+export declare function parseRoleRuntimeContinueCommand(_text: string): {
     continuationNote?: string;
 } | null;
-export declare function parseRoleRuntimeNaturalContinue(text: string): {
+/** Retired: natural-language continuation is deliberately not an authority proof. */
+export declare function parseRoleRuntimeNaturalContinue(_text: string): {
     continuationNote: string;
 } | null;
 export declare function userMessageText(message: unknown): string | null;

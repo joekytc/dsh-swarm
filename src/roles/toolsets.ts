@@ -492,6 +492,8 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
 
 const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'spec_card_view']);
 export function isCompletedRoleReadTool(name: string): boolean { return ROLE_READ_TOOLS.has(name); }
+const ROLE_DIALOGUE_TOOLS = new Set(['ask_user_question']);
+export function isRoleDialogueTool(name: string): boolean { return ROLE_DIALOGUE_TOOLS.has(name); }
 
 // ── 角色工具 allowlist（P0-1，设计 §5.1）────────────────────────────────────
 // 期望集按角色固定；自有层（kanban_*/wiki_*/prefetch_*/spec_card_view/ocr_review）
@@ -501,7 +503,7 @@ export function isCompletedRoleReadTool(name: string): boolean { return ROLE_REA
 const ROLE_EXPECTED_TOOLS: Record<Exclude<Role, 'v'>, readonly string[]> = {
   d: ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
     'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents', 'wiki_read', 'wiki_search',
-    'skill', 'office_render', 'office_convert', 'office_recalculate'],
+    'skill', 'office_render', 'office_convert', 'office_recalculate', 'ask_user_question'],
   p: ['read', 'glob', 'grep', 'bash', 'write', 'wiki_read', 'wiki_search',
     'skill', 'office_render', 'office_convert', 'office_recalculate'],
   w: ['read', 'wiki_read', 'wiki_search'],
@@ -646,8 +648,8 @@ export function buildCompletedRoleSessionGuard(
       if (ROLE_READ_TOOLS.has(name)) return undefined;
       return '任务已完成，当前角色会话权限已终止；请走链级工作流/创建获授权新任务。';
     }
-    if (task.status === 'blocked' && name !== 'kanban_comment' && !ROLE_READ_TOOLS.has(name)) {
-      return '当前任务已 blocked；请用 kanban_comment 转述错误，等待任务级恢复。';
+    if (task.status === 'blocked' && name !== 'kanban_comment' && !ROLE_READ_TOOLS.has(name) && !isRoleDialogueTool(name)) {
+      return '当前任务已 blocked；请用 kanban_comment 转述错误，等待用户在本卡会话输入 /resume（可附描述）进行任务级恢复，或在看板解除阻塞。';
     }
     if (task.assignee !== 'v' && (name === 'kanban_complete' || name === 'kanban_block' || name === 'kanban_heartbeat' || name === 'kanban_comment' || name.startsWith('prefetch_'))) {
       const args = execution.arguments as { taskId?: unknown } | undefined;
@@ -655,8 +657,8 @@ export function buildCompletedRoleSessionGuard(
     }
     const publicationPhase = task.assignee === 'w' ? wPublicationPhase(taskState, task) : undefined;
     if (chain?.executionContractVersion === 2 && task.status === 'interrupted'
-      && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment') {
-      return `当前任务 ${task.id} 已处于 runtime interrupted；写与执行工具已冻结，请走任务级恢复或重新派发后继续。`;
+      && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment' && !isRoleDialogueTool(name)) {
+      return `当前任务 ${task.id} 已处于 runtime interrupted；写与执行工具已冻结，请在本卡会话输入 /resume（可附描述）进行任务级恢复，或在看板点击「继续」。`;
     }
     if (task.assignee === 'w' && chain?.executionContractVersion === 2
       && publicationPhase !== 'w1' && task.status === 'running') {
@@ -678,7 +680,7 @@ export function buildCompletedRoleSessionGuard(
       const hasAttemptHistory = [...taskState.runtime.attempts.values()].some(candidate =>
         runtimeAttemptKey(candidate.identity).startsWith(runtimeTargetKey(target)));
       if (hasAttemptHistory && !liveAttempt && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment') {
-        return `当前任务 ${task.id} 的 V2 runtime attempt 已失效；写与执行工具已冻结，请走任务级恢复或重新派发后继续。`;
+        return `当前任务 ${task.id} 的 V2 runtime attempt 已失效；写与执行工具已冻结，请在本卡会话输入 /resume（可附描述）或重新派发后继续。`;
       }
     }
     if (task.assignee === 'w' && chain?.executionContractVersion === 2
