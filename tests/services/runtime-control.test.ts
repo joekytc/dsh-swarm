@@ -1108,4 +1108,82 @@ describe('KanbanService runtime lifecycle', () => {
     expect(result).toMatchObject({ ok: true });
     expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
   });
+
+  it('rotates a vanished session to the next incarnation on the same card', async () => {
+    const { service, task, target, chain } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'session-gone';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'activity-unknown',
+      category: 'session-protocol', source: 'host', confidence: 'verified',
+      detail: 'session-missing: creation receipt exists but stored session is absent. Reconcile the stored session binding before continuing.',
+      evidenceRefs: [],
+    });
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    const control = runtimeControlFor(service);
+    const input = { requestId: 'rotate-1', taskId: task.id, reason: '原会话文件已删除，人工确认换新会话' };
+
+    expect(await control.rotateSessionFromBoard(input, host, undefined)).toMatchObject({
+      ok: false, code: 'activity-unknown',
+    });
+    const recoverable = { stat: async () => ({ header: { id: identity.sessionId, cwd: chain.workspaceDir } }) };
+    expect(await control.rotateSessionFromBoard(input, host, recoverable)).toMatchObject({
+      ok: false, code: 'session-recoverable',
+    });
+    const live = fakeQuiescenceHost(identity.sessionId);
+    expect(await control.rotateSessionFromBoard(input, live.host, { stat: async () => undefined })).toMatchObject({
+      ok: false, code: 'activity-unknown',
+    });
+    expect(service.snapshotSync().tasks.get(task.id)?.sessionId).toBe(task.sessionId);
+
+    const absent = { stat: async () => undefined };
+    expect(await control.rotateSessionFromBoard(input, host, absent)).toMatchObject({
+      ok: true, sessionId: `kbn-${task.id}-r1`, delivery: 'dispatch',
+    });
+    let state = service.snapshotSync();
+    const rotated = state.tasks.get(task.id)!;
+    expect(rotated.sessionId).toBe(`kbn-${task.id}-r1`);
+    expect(rotated.sessionRotations).toBe(1);
+    expect(rotated.assignee).toBe(task.assignee);
+    expect(rotated.mode).toBe(task.mode);
+    expect(rotated.parents).toEqual(task.parents);
+    expect(rotated.status).toBe('ready');
+    expect(state.events.filter(event => event.kind === 'task/session-rotated')).toHaveLength(1);
+    expect(state.events.find(event => event.kind === 'task/session-rotated')?.payload).toMatchObject({
+      fromSessionId: task.sessionId, toSessionId: `kbn-${task.id}-r1`, requestId: 'rotate-1',
+    });
+    const nextRound = state.runtime.currentByTarget.get(runtimeTargetKey(target))!;
+    expect(nextRound.attemptId).toBeNull();
+    expect(nextRound.interruptionId).toBeNull();
+
+    expect(await control.rotateSessionFromBoard(input, host, absent)).toMatchObject({
+      ok: true, sessionId: `kbn-${task.id}-r1`,
+    });
+    state = service.snapshotSync();
+    expect(state.events.filter(event => event.kind === 'task/session-rotated')).toHaveLength(1);
+
+    const nextIdentity = await service.reserveRuntimeAttempt(target, nextRound.roundId);
+    expect(nextIdentity.sessionId).toBe(`kbn-${task.id}-r1`);
+  });
+
+  it('refuses to rotate a session that is still live or not bound to the current interruption', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.interruptRuntime(identity, {
+      id: 'session-gone', identity, target, code: 'activity-unknown',
+      category: 'session-protocol', source: 'host', confidence: 'verified',
+      detail: 'session-missing: creation receipt exists but stored session is absent', evidenceRefs: [],
+    });
+    const control = runtimeControlFor(service);
+    const live = fakeQuiescenceHost(identity.sessionId);
+    expect(await control.rotateSessionFromBoard({ requestId: 'r-live', taskId: task.id, reason: 'r' },
+      live.host, { stat: async () => undefined })).toMatchObject({ ok: false, code: 'activity-unknown' });
+    expect(service.snapshotSync().tasks.get(task.id)?.sessionId).toBe(task.sessionId);
+    expect(service.snapshotSync().events.some(event => event.kind === 'task/session-rotated')).toBe(false);
+  });
 });

@@ -12,7 +12,7 @@ import type {
 } from '../domain/runtime-execution.js';
 import {
   canCheckEmptyOrchestrationRound, canCheckEmptyRound, hasTaskRuntimeHistory, runtimeBlockedDispositionActionDigest,
-  runtimeOrchestrationTargetIsCurrent, runtimeTargetKey, runtimeWaiverReleaseGate,
+  runtimeAttemptKey, runtimeOrchestrationTargetIsCurrent, runtimeTargetKey, runtimeWaiverReleaseGate,
   validateRuntimeIdentity, validateRuntimeTarget, type RuntimeTargetOrchestration,
 } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
@@ -25,6 +25,7 @@ import { pendingRevision, recoveryAdapter, revisionRequestBlockEvent } from '../
 import { resolveReviewTarget } from '../domain/review-target.js';
 import type { Actor } from '../domain/permissions.js';
 import type { KanbanEvent } from '../domain/types.js';
+import { isPlainRecord as isRecord } from '../domain/runtime-execution.js';
 
 const VERIFIED_RUNTIME_CONTROL = Symbol('verified-runtime-control');
 type VerifiedRuntimeControl = RuntimeControlReceipt & {
@@ -179,6 +180,20 @@ export const inventoryUnavailable = Object.freeze({
   ok: false, code: 'activity-unknown', detail: 'Host Agent inventory is unavailable',
 } as const);
 
+/** Durable session storage surface used to prove an old incarnation is unrecoverable. */
+export interface SessionStorageProbe {
+  stat(id: unknown): Promise<{ header: { id: string; cwd?: string | null } } | undefined>;
+}
+
+export type RotateSessionResult =
+  | { ok: true; sessionId: string; roundId: string; delivery: 'dispatch' | 'already-active' }
+  | {
+      ok: false;
+      code: 'ambiguous-target' | 'permission-denied' | 'unavailable' | 'activity-unknown'
+        | 'stale-interruption' | 'stale-session' | 'session-recoverable';
+      detail: string;
+    };
+
 /** Verify one persisted runtime identity (or its proven absence) before another round. */
 async function verifyHostQuiescence(
   kanban: KanbanService,
@@ -313,6 +328,129 @@ export class RuntimeControlService {
       continuationNote: input.continuationNote ?? '',
     });
     return this.withContinuationFlight(`board:${requestId}`, digest, () => this.continueFromBoardOnce(input, host));
+  }
+
+  /**
+   * Human-confirmed recovery of a card whose session incarnation is gone.
+   *
+   * The old session must be proven unrecoverable by durable storage (absent,
+   * or bound to another cwd), the old Agent must not be live and its attempt
+   * must be settled. Only then does the same card rotate to the next session
+   * incarnation and open a fresh round. Card identity, parents and phase
+   * receipts stay untouched; the old session id and receipts stay in history.
+   */
+  async rotateSessionFromBoard(input: {
+    requestId: string;
+    taskId: string;
+    reason: string;
+  }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult> {
+    const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
+    const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : '';
+    const reason = typeof input?.reason === 'string' ? input.reason.trim() : '';
+    if (!requestId || !taskId || !reason) {
+      return { ok: false, code: 'ambiguous-target', detail: 'requestId, taskId and reason are required' };
+    }
+    const state = this.kanban.snapshotSync();
+    const task = state.tasks.get(taskId);
+    const chain = task ? state.chains.get(task.chainId) : undefined;
+    if (!task || !chain) return { ok: false, code: 'unavailable', detail: 'session rotation task is unavailable' };
+    if (!state.runtime.adoptedChains.has(task.chainId)) {
+      return { ok: false, code: 'unavailable', detail: 'session rotation requires an adopted V2 task' };
+    }
+    if (chain.status !== 'executing') {
+      return { ok: false, code: 'unavailable', detail: `chain is ${chain.status}; session rotation is unavailable` };
+    }
+    const target: RuntimeTarget = { kind: 'task', chainId: task.chainId, taskId: task.id };
+    const priorReceipt = state.runtime.continueReceipts.get(requestId);
+    if (priorReceipt?.roundId) {
+      if (priorReceipt.controlRef !== 'board:' + requestId
+        || runtimeTargetKey(priorReceipt.target) !== runtimeTargetKey(target)) {
+        return { ok: false, code: 'permission-denied', detail: 'requestId is already bound to a different continuation' };
+      }
+      return { ok: true, sessionId: task.sessionId, roundId: priorReceipt.roundId, delivery: 'already-active' };
+    }
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    const interruption = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
+    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) {
+      return { ok: false, code: 'stale-interruption', detail: 'the requested interruption is no longer current' };
+    }
+    const identity = interruption.identity;
+    if (!identity) {
+      return { ok: false, code: 'stale-session', detail: 'the interruption has no session identity to rotate' };
+    }
+    // A previous attempt may have committed the rotation and then failed to
+    // open the continuation round. The same request resumes from that point
+    // instead of rotating a second time.
+    const committedRotation = state.events.find(event => event.kind === 'task/session-rotated'
+      && isRecord(event.payload) && event.payload['requestId'] === requestId);
+    const rotationPending = committedRotation !== undefined;
+    if (rotationPending) {
+      if (committedRotation.taskId !== taskId || !isRecord(committedRotation.payload)
+        || committedRotation.payload['toSessionId'] !== task.sessionId) {
+        return { ok: false, code: 'permission-denied', detail: 'requestId is already bound to a different rotation' };
+      }
+    } else if (identity.sessionId !== task.sessionId) {
+      return { ok: false, code: 'stale-session', detail: 'the interruption does not belong to the current session incarnation' };
+    }
+    if (task.status !== 'interrupted') {
+      return { ok: false, code: 'unavailable', detail: `session rotation requires an interrupted task, got: ${task.status}` };
+    }
+    const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
+    if (!attempt || attempt.status !== 'settled') {
+      return { ok: false, code: 'activity-unknown', detail: 'the previous runtime attempt has not settled' };
+    }
+    if (!rotationPending) {
+      let live: unknown;
+      try { live = host.agents.get(identity.sessionId); }
+      catch { return { ok: false, code: 'activity-unknown', detail: 'Host Agent inventory is unavailable' }; }
+      if (live) {
+        return { ok: false, code: 'activity-unknown', detail: 'the old session is still live; stop it before rotating' };
+      }
+      if (!sessionProbe || typeof sessionProbe.stat !== 'function') {
+        return { ok: false, code: 'activity-unknown', detail: 'session storage is unavailable; cannot prove the old session unrecoverable' };
+      }
+      let stored: { header: { id: string; cwd?: string | null } } | undefined;
+      try { stored = await sessionProbe.stat(identity.sessionId); }
+      catch (error) {
+        return { ok: false, code: 'activity-unknown', detail: 'session storage read failed: ' + String(error instanceof Error ? error.message : error) };
+      }
+      const workspaceDir = chain.workspaceDir ?? null;
+      const unrecoverable = !stored || stored.header.id !== identity.sessionId
+        || (workspaceDir !== null && stored.header.cwd !== workspaceDir);
+      if (!unrecoverable) {
+        return { ok: false, code: 'session-recoverable', detail: 'the stored session still matches the task; continue it instead of rotating' };
+      }
+    }
+    let evidence: Awaited<ReturnType<typeof quiesceMissingRuntimeAgent>>;
+    try {
+      evidence = await quiesceMissingRuntimeAgent(identity.sessionId, host, {
+        reason: `rotate session ${requestId}`,
+        identity,
+        absentSession: true,
+      });
+    } catch (error) {
+      return { ok: false, code: 'activity-unknown', detail: String(error instanceof Error ? error.message : error) };
+    }
+    const rotated = rotationPending
+      ? task
+      : await this.kanban.rotateTaskSession(taskId, reason, requestId, 'human');
+    const authority = Object.freeze({
+      controlId: 'board:' + requestId,
+      origin: 'board' as const,
+      action: 'continue-runtime' as const,
+      ownerSessionId: chain.ownerSessionId,
+      messageId: requestId,
+      target,
+      expectedInterruptionId: interruption.id,
+      qualityScope: this.kanban.runtimeQualityScopeForInterruption(target, interruption.id),
+      quiescence: { kind: 'host-agent' as const, evidence },
+      [VERIFIED_RUNTIME_CONTROL]: true as const,
+    }) satisfies VerifiedRuntimeControl;
+    const continued = await this.continueWithAuthority({
+      requestId, target, expectedInterruptionId: interruption.id,
+    }, authority);
+    if (!continued.ok) return { ok: false, code: continued.code, detail: continued.detail } as RotateSessionResult;
+    return { ok: true, sessionId: rotated.sessionId, roundId: continued.roundId, delivery: continued.delivery } as RotateSessionResult;
   }
 
   private async continueFromBoardOnce(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {

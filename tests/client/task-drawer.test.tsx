@@ -60,6 +60,22 @@ describe('TaskDrawer', () => {
     expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
   });
 
+  it('rotates a vanished session only through the human action', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const target = { kind: 'task' as const, chainId: 'ch_1', taskId: 't_1' };
+    renderDetail({
+      task: { ...task, status: 'interrupted' }, onAction,
+      rotateSessionAction: { target, interruptionId: 'session-gone', sessionId: task.sessionId },
+    });
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '换新会话继续' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'rotate-session', taskId: 't_1', requestId: expect.any(String),
+    }));
+    expect(await screen.findByText('已换新会话，等待系统派发。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '已换新会话' })).toHaveProperty('disabled', true);
+  });
+
   it('keeps failed comments and sends edited continuation notes with a new request id', async () => {
     const onComment = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
     const onAction = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ok: true });

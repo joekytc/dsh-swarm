@@ -70,6 +70,11 @@ export interface RuntimeHostQuiescenceOptions {
      * terminals are no longer owned by a running Agent and cannot hold activity.
      */
     settledFailure?: boolean;
+    /**
+     * Durable session storage proved the session absent, so no terminal, job
+     * or descendant can still be owned by it even without a live Agent object.
+     */
+    absentSession?: boolean;
 }
 /** Read-only: a job or child without a verified owner must never be stopped here. */
 export declare function emptyHostHistory(sessionId: string, host: RuntimeQuiescenceHost): Promise<boolean>;

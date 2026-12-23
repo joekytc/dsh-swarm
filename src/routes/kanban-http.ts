@@ -330,7 +330,7 @@ export function registerKanbanHttp(
           // adopted V2 targets using the server's task/chain mapping, never an
           // actor or a caller-supplied chain alone. Continue and acceptance have
           // their own stronger, action-specific provenance checks below.
-          if (body.type !== 'continue' && body.type !== 'acceptance-draft'
+          if (body.type !== 'continue' && body.type !== 'rotate-session' && body.type !== 'acceptance-draft'
             && body.type !== 'acceptance-submit' && body.type !== 'acceptance-pass') {
             const state = provider.service.snapshotSync();
             const taskId = body.taskId == null ? '' : String(body.taskId);
@@ -431,6 +431,56 @@ export function registerKanbanHttp(
               return;
             }
             json(res, 200, { ok: true, roundId: result.roundId, delivery: result.delivery });
+            return;
+          }
+          if (body.type === 'rotate-session') {
+            const connection = ctx.get('connection') as {
+              browserPeer?: { id?: unknown };
+              operator?: { id?: unknown };
+              admit?: (request: IncomingMessage) => { peer?: unknown; rejection?: unknown };
+            } | undefined;
+            if (typeof connection?.admit !== 'function') {
+              json(res, 503, { error: 'runtime human-source admission unavailable' });
+              return;
+            }
+            let admission: { peer?: unknown; rejection?: unknown };
+            try { admission = connection.admit(req); }
+            catch { json(res, 503, { error: 'runtime human-source admission unavailable' }); return; }
+            if (admission?.rejection === 401 || admission?.rejection === 403) {
+              json(res, admission.rejection, { error: 'runtime operator not admitted' });
+              return;
+            }
+            const peer = admission?.peer as { id?: unknown } | undefined;
+            const peerId = typeof peer?.id === 'string' ? peer.id.trim() : '';
+            const owner = connection.browserPeer ?? connection.operator;
+            const ownerId = typeof owner?.id === 'string' ? owner.id.trim() : '';
+            if (!peerId || !ownerId || admission?.rejection !== undefined || peerId !== ownerId) {
+              json(res, 503, { error: 'runtime human-source admission unavailable' });
+              return;
+            }
+            const host: RuntimeQuiescenceHost = {
+              agents: ctx.get('agents') as RuntimeQuiescenceHost['agents'],
+              terminals: ctx.get('terminals') as RuntimeQuiescenceHost['terminals'],
+              jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
+              subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
+            };
+            const persistence = ctx.get('sessionPersistence') as {
+              stat(id: never): Promise<{ header: { id: string; cwd?: string } } | undefined>;
+            } | undefined;
+            const result = await runtimeControlFor(provider.service).rotateSessionFromBoard({
+              requestId: String(body.requestId ?? ''),
+              taskId: String(body.taskId ?? ''),
+              reason: String(body.reason ?? ''),
+            }, host, persistence);
+            if (!result.ok) {
+              const status = result.code === 'ambiguous-target' ? 400
+                : result.code === 'unavailable' ? 503
+                  : result.code === 'permission-denied' ? 403
+                    : result.code === 'session-recoverable' ? 409 : 409;
+              json(res, status, { error: result.code, detail: result.detail });
+              return;
+            }
+            json(res, 200, { ok: true, sessionId: result.sessionId, roundId: result.roundId, delivery: result.delivery });
             return;
           }
           if (body.type === 'upgrade-runtime-policy') {

@@ -683,6 +683,14 @@ export declare class KanbanService {
     continueRuntime(input: ContinueRuntimeInput, authority: RuntimeControlReceipt): Promise<ContinueRuntimeResult>;
     /** Record a v2 role session only after the host creation and persistence flush succeed. */
     recordSessionCreated(taskId: string, sessionId: string, actor: Actor, runtimeIdentityInput?: RuntimeIdentity): Promise<void>;
+    /**
+     * Human-confirmed rotation of a task to a fresh session incarnation.
+     *
+     * The card identity, parents, phase receipt and delivery relations are
+     * untouched: only the session binding advances to the next deterministic
+     * incarnation. Old receipts and the old session id stay in the event log.
+     */
+    rotateTaskSession(taskId: string, reasonInput: string, requestIdInput: string, actor: Actor): Promise<Task>;
     completeTask(taskId: string, handoff: Handoff, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;

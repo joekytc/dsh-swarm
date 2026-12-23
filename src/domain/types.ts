@@ -81,7 +81,7 @@ export type EventKind =
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | ContractEvent['type']
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended'
-  | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented'
+  | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/session-rotated' | 'task/heartbeat' | 'task/commented'
   | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived'
   | 'task/gate-passed' | 'task/gate-failed' // 实测闸：completeTask 实测执行结果（gateHook 装配层注入，human 无豁免）
   | 'task/gate-skipped' // 实测闸"本该跑却没跑"警报（PR1 互证：④声明跳过-纯文档放行留痕）
@@ -182,6 +182,8 @@ export interface Task {
   heartbeats: number[];
   /** 确定性会话 id（kbn-<taskId>），与角色会话 id 一致，供追踪定位与 resume。 */
   sessionId: string;
+  /** Number of human-confirmed session rotations for this card; the session id suffix is this count. */
+  sessionRotations?: number;
   /** 返工来源任务 id（评审失败 createReworkTask 生成）；null=非返工卡。 */
   reworkOfTaskId: string | null;
   /** 创建该返工卡的失败评审卡；可选以兼容旧事件。 */

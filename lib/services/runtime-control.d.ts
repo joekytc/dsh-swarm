@@ -18,6 +18,25 @@ export declare const inventoryUnavailable: Readonly<{
     readonly code: "activity-unknown";
     readonly detail: "Host Agent inventory is unavailable";
 }>;
+/** Durable session storage surface used to prove an old incarnation is unrecoverable. */
+export interface SessionStorageProbe {
+    stat(id: unknown): Promise<{
+        header: {
+            id: string;
+            cwd?: string | null;
+        };
+    } | undefined>;
+}
+export type RotateSessionResult = {
+    ok: true;
+    sessionId: string;
+    roundId: string;
+    delivery: 'dispatch' | 'already-active';
+} | {
+    ok: false;
+    code: 'ambiguous-target' | 'permission-denied' | 'unavailable' | 'activity-unknown' | 'stale-interruption' | 'stale-session' | 'session-recoverable';
+    detail: string;
+};
 /** Server-owned control entry points. Authority objects never cross a tool schema or HTTP body. */
 export declare class RuntimeControlService {
     private readonly kanban;
@@ -53,6 +72,20 @@ export declare class RuntimeControlService {
         actor: Actor;
     }, host?: RuntimeQuiescenceHost): Promise<KanbanEvent>;
     continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
+    /**
+     * Human-confirmed recovery of a card whose session incarnation is gone.
+     *
+     * The old session must be proven unrecoverable by durable storage (absent,
+     * or bound to another cwd), the old Agent must not be live and its attempt
+     * must be settled. Only then does the same card rotate to the next session
+     * incarnation and open a fresh round. Card identity, parents and phase
+     * receipts stay untouched; the old session id and receipts stay in history.
+     */
+    rotateSessionFromBoard(input: {
+        requestId: string;
+        taskId: string;
+        reason: string;
+    }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult>;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
     continueFromRoleUser(input: {

@@ -119,7 +119,7 @@ export class AgentRunner {
       // 缺失时询问用户注册工作区；仍不可得 → block('workspace-unknown')，绝不静默落 kanban 存储目录。
       const chain = taskChain;
     if (runtimeIdentity) {
-      const expectedSessionId = task.resumeSessionId ?? `kbn-${task.id}`;
+      const expectedSessionId = task.resumeSessionId ?? task.sessionId;
       const current = state.runtime.currentByTarget.get(runtimeTargetKey(runtimeIdentity.target));
       const attempt = state.runtime.attempts.get(runtimeAttemptKey(runtimeIdentity));
       if (runtimeIdentity.target.kind !== 'task' || runtimeIdentity.target.chainId !== task.chainId
@@ -403,14 +403,19 @@ export class AgentRunner {
 
       // v2 role sessions require a durable creation receipt and a matching stored header.
       // An earlier claim is not a creation receipt: spawn may have failed before or after storage acquisition.
-      const sessionId = task.resumeSessionId ?? `kbn-${taskId}`;
+      const sessionId = task.resumeSessionId ?? task.sessionId;
       let persistence: {
         stat(id: ReturnType<typeof SessionId>): Promise<{ header: { id: string; cwd?: string } } | undefined>;
         flush(): Promise<void>;
       } | undefined;
       try { persistence = this.ctx.get('sessionPersistence') as typeof persistence; }
       catch { persistence = undefined; }
-      const sessionReceipts = state.events.filter((event) => event.taskId === taskId && event.kind === 'task/session-created');
+      // Only the receipt for the current session incarnation is authoritative.
+      // Receipts of earlier incarnations stay in the log after a human rotation.
+      const sessionReceipts = state.events.filter((event) => event.taskId === taskId
+        && event.kind === 'task/session-created'
+        && typeof event.payload['sessionId'] === 'string'
+        && event.payload['sessionId'] === sessionId);
       // v2 的“会话是否已存在”只认持久化事实：有回执或存储里有该会话才算存在过。
       // claimed/attempts 只是调度痕迹，create 可能在其之前或之后失败，不能当作成立证据。
       let v2SessionExists = false;
@@ -624,13 +629,13 @@ export class AgentRunner {
           agent = hasRunHistory
             ? bindRuntimeAgent(await resumeOrReuse(
                 this.ctx.get('agents') as unknown as { resume(o: unknown): Promise<{ agent: AgentLike }>; get?(id: string): AgentLike | undefined },
-                task.resumeSessionId ?? `kbn-${taskId}`,
+                task.resumeSessionId ?? task.sessionId,
                 { setup, role: task.assignee, taskId: task.id },
               ))
             : bindRuntimeAgent((await this.createWithAdmission(admission, taskId, () => (
                 this.ctx.get('agents') as unknown as { create(o: unknown): Promise<{ agent: AgentLike }> }
               ).create({
-                sessionId: SessionId(`kbn-${taskId}`),
+                sessionId: SessionId(sessionId),
                 meta: { cwd: sessionCwd },
                 setup,
               }))).agent);
@@ -652,9 +657,9 @@ export class AgentRunner {
                   activeEffort = candidate.reasoningEffort;
                   activeSelection = candidate;
                   const spawned = hasRunHistory
-                    ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
+                    ? await resumeOrReuse(agents, task.resumeSessionId ?? task.sessionId, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
                     : (await this.createWithAdmission(admission, taskId, () => (
-                        agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })
+                        agents.create({ sessionId: SessionId(sessionId), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })
                       ))).agent;
                   return bindRuntimeAgent(spawned);
                 },
@@ -732,7 +737,7 @@ export class AgentRunner {
       const eventsBase = Number(agent.session.seq);
 
       // 归组：角色会话 attach 到 cwd 对应工作区（无则询问创建；失败不阻断）
-      const attachId = task.resumeSessionId ?? `kbn-${task.id}`;
+      const attachId = task.resumeSessionId ?? task.sessionId;
       await attachSessionToWorkspace(this.ctx, attachId, sessionCwd, 'task ' + task.id + ' ' + task.assignee + '/' + task.mode);
 
       try {

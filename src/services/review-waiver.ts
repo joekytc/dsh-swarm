@@ -26,7 +26,7 @@ export async function waiveReviewAndCancel(
   const ids = [event.payload['reworkTaskId'], event.payload['followupReviewTaskId']]
     .filter((id): id is string => typeof id === 'string');
   const results = await Promise.all(ids.map(async (taskId) => {
-    const sessionId = 'kbn-' + taskId;
+    const sessionId = service.snapshotSync().tasks.get(taskId)?.sessionId ?? 'kbn-' + taskId;
     try {
       await agents?.get(sessionId)?.cancel('waived-rework-closed');
       return null;

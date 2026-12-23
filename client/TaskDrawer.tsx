@@ -63,6 +63,7 @@ export function TaskDrawer(props: {
   readOnly?: boolean;
   dispositions?: readonly string[];
   continueAction?: { target: RuntimeTarget; interruptionId: string } | null;
+  rotateSessionAction?: { target: RuntimeTarget; interruptionId: string; sessionId: string; requestId?: string } | null;
   runtime?: RuntimeView | null;
   chainProgress?: string | null;
   decision?: DecisionView | null;
@@ -118,6 +119,9 @@ export function TaskDrawer(props: {
         : runtime?.v2 && humanDecision ? '确认后继续恢复'
           : systemManaged ? '继续恢复' : '继续';
   const [continuedInterruption, setContinuedInterruption] = useState<string | null>(null);
+  const [rotateBusy, setRotateBusy] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
+  const [rotatedSessionId, setRotatedSessionId] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [comment, setComment] = useState('');
   const [sending, setSending] = useState(false);
@@ -177,6 +181,24 @@ export function TaskDrawer(props: {
       setContinueError('继续失败：' + String(error));
     } finally {
       setContinueBusy(false);
+    }
+  };
+  const submitRotateSession = async () => {
+    const action = props.rotateSessionAction;
+    if (!action || rotateBusy || rotatedSessionId) return;
+    const requestId = action.requestId ?? newActionRequestId();
+    setRotateError(null);
+    setRotateBusy(true);
+    try {
+      await props.onAction({
+        type: 'rotate-session', taskId: task.id, reason: `人工确认换新会话：${action.sessionId}`,
+        requestId,
+      });
+      setRotatedSessionId(action.sessionId);
+    } catch (error) {
+      setRotateError('换新会话失败：' + String(error));
+    } finally {
+      setRotateBusy(false);
     }
   };
   /** 豁免提交（2026-09-15）：校验必给反馈 + 在途禁用 + 成功显式提示；失败保留输入可重试。 */
@@ -253,6 +275,7 @@ export function TaskDrawer(props: {
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
           {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueLabel}</button>}
+          {props.rotateSessionAction && <button type="button" disabled={rotateBusy || !!rotatedSessionId} onClick={() => void submitRotateSession()}>{rotatedSessionId ? '已换新会话' : rotateBusy ? '正在换新会话…' : '换新会话继续'}</button>}
           {showUnblock && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {showRetry && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
           {['done', 'failed'].includes(task.status) && !systemManaged && !phaseGateContinue && (
@@ -282,6 +305,8 @@ export function TaskDrawer(props: {
         </section>
       )}
       {continueError && <div role="alert">{continueError}</div>}
+      {rotateError && <div role="alert">{rotateError}</div>}
+      {rotatedSessionId && <div role="status">已换新会话，等待系统派发。</div>}
       {showContinue && props.continueAction && continuedInterruption === props.continueAction.interruptionId && <div role="status">已提交继续请求，等待系统派发。</div>}
       {props.actionError?.taskId === task.id && (
         <div className="dsh-kb-action-error" role="alert">

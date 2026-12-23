@@ -76,6 +76,36 @@ describe('shared runtime view', () => {
     });
   });
 
+  it('offers session rotation instead of continue when the stored session is gone', async () => {
+    const { service, chainId, taskId } = await chainFixture({ adopted: true });
+    const state = await service.snapshot();
+    const task = state.tasks.get(taskId)!;
+    const target = { kind: 'task' as const, chainId, taskId };
+    const stop = {
+      id: 'session-gone', identity: { target, roundId: 'round', attemptId: 'attempt', sessionId: task.sessionId },
+      target, code: 'activity-unknown' as const, category: 'session-protocol' as const,
+      source: 'host' as const, confidence: 'verified' as const,
+      detail: 'session-missing: creation receipt exists but stored session is absent. Reconcile the stored session binding before continuing.',
+      evidenceRefs: [],
+    };
+    const interrupted = {
+      ...state,
+      tasks: new Map(state.tasks).set(taskId, { ...task, status: 'interrupted' as const }),
+      runtime: {
+        ...state.runtime,
+        currentByTarget: new Map(state.runtime.currentByTarget).set(JSON.stringify(['task', chainId, taskId]), {
+          target, roundId: 'round', attemptId: 'attempt', interruptionId: stop.id,
+        }),
+        interruptions: new Map(state.runtime.interruptions).set(stop.id, stop),
+      },
+    };
+    const view = buildRuntimeView(interrupted, interrupted.tasks.get(taskId)!);
+    expect(view.actions.some(action => action.kind === 'continue')).toBe(false);
+    expect(view.actions).toContainEqual({
+      kind: 'rotate-session', target, interruptionId: 'session-gone', sessionId: task.sessionId,
+    });
+  });
+
   it.each([
     ['workspace-unknown: missing', false],
     ['target-repo-path-unresolved: missing', false],

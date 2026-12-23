@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
@@ -403,6 +404,41 @@ describe('AgentRunner', () => {
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
       expect(state.events.findLast((event) => event.taskId === t.id && event.kind === 'task/blocked')?.payload['reason']).toContain('session-missing');
       expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('creates the rotated session incarnation after a vanished receipted session', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true, false);
+    try {
+      const createdIds: string[] = [];
+      let stored = false;
+      const persistence = {
+        stat: vi.fn(async (id: unknown) => stored ? { header: { id: String(id), cwd: '/ws/main' } } : undefined),
+        flush: vi.fn(async () => { stored = true; }),
+      };
+      const agents = {
+        create: vi.fn(async (o: unknown) => {
+          createdIds.push(String((o as { sessionId?: unknown }).sessionId));
+          return fakeCreate({ completes: false, svc, taskId: t.id })(o);
+        }),
+        resume: vi.fn(),
+      };
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      stored = false;
+      await new FileEventStore(dir).append({
+        chainId: t.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+        payload: { version: 1, policySnapshot: { ...DEFAULT_RUNTIME_POLICY } },
+      });
+      svc.snapshotSync();
+      await svc.rotateTaskSession(t.id, '原会话已删除，人工确认换新会话', 'rotate-runner-1', 'human');
+      await runner.runTask(t.id);
+      const state = await svc.snapshot();
+      expect(createdIds).toEqual([t.sessionId, `kbn-${t.id}-r1`]);
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(state.events.filter(event => event.taskId === t.id && event.kind === 'task/session-created')
+        .map(event => event.payload['sessionId'])).toEqual([t.sessionId, `kbn-${t.id}-r1`]);
+      expect(state.tasks.get(t.id)?.sessionId).toBe(`kbn-${t.id}-r1`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

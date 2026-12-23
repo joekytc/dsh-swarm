@@ -228,7 +228,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     } as ContractProductionExecution;
   }
   const { task, chain } = binding;
-  if (input.sessionId !== `kbn-${task.id}`) {
+  if (input.sessionId !== (task.sessionId ?? `kbn-${task.id}`)) {
     return {
       async run() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
       async verifyCurrentInputs() { return false; },

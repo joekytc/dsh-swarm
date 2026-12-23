@@ -50,6 +50,7 @@ export type RuntimeViewStopReason = {
 
 export type RuntimeViewAction =
   | { kind: 'continue'; target: RuntimeTarget; interruptionId: string; noteOptional: boolean }
+  | { kind: 'rotate-session'; target: RuntimeTarget; interruptionId: string; sessionId: string; requestId?: string }
   | { kind: 'disposition'; target: RuntimeTarget; dispositions: readonly string[]; reasonRequired: true }
   | { kind: 'comment'; target: RuntimeTarget }
   | { kind: 'none' };
@@ -139,8 +140,38 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
   const stop = ownStop ?? reviewGate?.stop ?? null;
   const identity = v2 ? identityOf(state, target) : null;
   const actions: RuntimeViewAction[] = [];
+  const sessionGone = !!ownStop && !!ownStop.identity && ownStop.identity.sessionId === task.sessionId
+    && /session-(missing|identity-unknown):/.test(ownStop.detail);
+  const rotationEvent = v2 && lifecycle === 'interrupted' && ownStop && ownStop.identity
+    && ownStop.identity.sessionId !== task.sessionId
+    ? [...state.events].reverse().find(event => event.kind === 'task/session-rotated' && event.taskId === task.id
+      && typeof event.payload['requestId'] === 'string'
+      && ![...state.runtime.continueReceipts.values()].some(receipt =>
+        receipt.controlRef === 'board:' + event.payload['requestId'] && receipt.roundId !== null))
+    : undefined;
 
-  if (v2 && chain?.status === 'executing' && lifecycle === 'interrupted' && ownStop
+  if (v2 && chain?.status === 'executing' && lifecycle === 'interrupted' && ownStop && rotationEvent) {
+    // A human rotation was committed but its continuation round did not open.
+    // Retrying the same action resumes that rotation without rotating again.
+    const requestId = String(rotationEvent.payload['requestId']);
+    actions.push({
+      kind: 'rotate-session',
+      target,
+      interruptionId: ownStop.id,
+      sessionId: ownStop.identity!.sessionId,
+      ...(requestId ? { requestId } : {}),
+    });
+  } else if (v2 && chain?.status === 'executing' && lifecycle === 'interrupted' && ownStop && sessionGone) {
+    // The stored session cannot be resumed. Only a human-confirmed rotation to
+    // the next incarnation can recover this card; a plain continue would fail
+    // against the same missing session.
+    actions.push({
+      kind: 'rotate-session',
+      target,
+      interruptionId: ownStop.id,
+      sessionId: task.sessionId,
+    });
+  } else if (v2 && chain?.status === 'executing' && lifecycle === 'interrupted' && ownStop
     && (ownStop.identity || canCheckEmptyRound(state, task, ownStop))
     && runtimeContinuationWindowReady(state, target, ownStop)) {
     // An interrupted card continues on the same card. The continuation note

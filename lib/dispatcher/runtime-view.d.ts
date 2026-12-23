@@ -36,6 +36,12 @@ export type RuntimeViewAction = {
     interruptionId: string;
     noteOptional: boolean;
 } | {
+    kind: 'rotate-session';
+    target: RuntimeTarget;
+    interruptionId: string;
+    sessionId: string;
+    requestId?: string;
+} | {
     kind: 'disposition';
     target: RuntimeTarget;
     dispositions: readonly string[];

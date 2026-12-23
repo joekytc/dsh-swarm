@@ -61,6 +61,11 @@ export interface RuntimeHostQuiescenceOptions {
    * terminals are no longer owned by a running Agent and cannot hold activity.
    */
   settledFailure?: boolean;
+  /**
+   * Durable session storage proved the session absent, so no terminal, job
+   * or descendant can still be owned by it even without a live Agent object.
+   */
+  absentSession?: boolean;
 }
 
 const DEFAULT_QUIESCENCE_TIMEOUT_MS = 30_000;
@@ -270,7 +275,7 @@ export async function quiesceMissingRuntimeAgent(
   if (readAgents(host).some(agent => agent.id === sessionId)) {
     throw new Error('runtime host quiescence: Agent registry is inconsistent');
   }
-  if (host.terminals && !options.settledFailure) {
+  if (host.terminals && !options.settledFailure && !options.absentSession) {
     throw new Error('runtime host quiescence: terminal owner cannot be verified without its Agent');
   }
 

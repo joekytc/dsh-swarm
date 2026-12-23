@@ -66,7 +66,7 @@ export interface ReviewEvidence {
     openCodeReview?: Record<string, unknown>;
     reviewPage?: PtReviewPageEvidence;
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/closeout-stage' | 'task/blocked-completion-input' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | RuntimeEventKind | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'acceptance/requested' | 'acceptance/draft-saved' | 'acceptance/confirmation-granted' | 'acceptance/batch-closed' | 'acceptance/submitted' | 'acceptance/passed' | 'acceptance/failed' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/closeout-stage' | 'task/blocked-completion-input' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/session-rotated' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | RuntimeEventKind | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'acceptance/requested' | 'acceptance/draft-saved' | 'acceptance/confirmation-granted' | 'acceptance/batch-closed' | 'acceptance/submitted' | 'acceptance/passed' | 'acceptance/failed' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -147,6 +147,8 @@ export interface Task {
     heartbeats: number[];
     /** 确定性会话 id（kbn-<taskId>），与角色会话 id 一致，供追踪定位与 resume。 */
     sessionId: string;
+    /** Number of human-confirmed session rotations for this card; the session id suffix is this count. */
+    sessionRotations?: number;
     /** 返工来源任务 id（评审失败 createReworkTask 生成）；null=非返工卡。 */
     reworkOfTaskId: string | null;
     /** 创建该返工卡的失败评审卡；可选以兼容旧事件。 */

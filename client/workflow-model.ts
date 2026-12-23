@@ -1824,10 +1824,16 @@ export function taskWaitingOf(
         ? '条件恢复后可申请解除阻塞，系统将重新核验'
         : '当前没有可用的解除证明，请核对原始诊断和运行记录' };
     }
-    if (task.status === 'interrupted') return {
-      waitingFor: '旧会话停止证明', risk: null, nextStep: runtime.actions.some(action => action.kind === 'continue')
-        ? '可从原卡继续，启动前将核验旧会话已停止' : '先核对宿主运行记录和会话身份，避免重复执行',
-    };
+    if (task.status === 'interrupted') {
+      if (runtime.actions.some(action => action.kind === 'rotate-session')) return {
+        waitingFor: '会话已不可恢复', risk: null,
+        nextStep: '人工确认后换新会话继续：原卡与依赖保持不变，旧会话记录保留',
+      };
+      return {
+        waitingFor: '旧会话停止证明', risk: null, nextStep: runtime.actions.some(action => action.kind === 'continue')
+          ? '可从原卡继续，启动前将核验旧会话已停止' : '先核对宿主运行记录和会话身份，避免重复执行',
+      };
+    }
   }
   if (attention.kind === 'system') {
     return {

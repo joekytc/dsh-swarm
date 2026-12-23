@@ -504,11 +504,18 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       return policy ? approvedRepoBindings(policy.body) : [];
     })();
     const existingAnchors = deliveryAnchorsForTask(runtime, task.id);
-    if (existingAnchors.some(existing => existing.repoDir === anchor.repoDir)) {
+    const sameRepo = existingAnchors.find(existing => existing.repoDir === anchor.repoDir);
+    if (sameRepo && sameRepo.identity.sessionId === anchor.identity.sessionId) {
       throw new Error(`runtime projection: [anchor-duplicate-for-repo]: delivery worktree anchors allow only one anchor per repository per D task (duplicate: ${anchor.repoDir}). Keep the existing anchor for this repository or bind a different approved repository, then retry.`);
     }
+    if (sameRepo && canonicalDigest({ ...sameRepo, identity: anchor.identity }) !== canonicalDigest(anchor)) {
+      throw new Error(`runtime projection: [anchor-duplicate-for-repo]: the rotated session cannot rebind a different delivery worktree for the same repository (duplicate: ${anchor.repoDir}).`);
+    }
     const repoOrder = new Map(approvedBindings.map((binding, index) => [binding.repoDir, index] as const));
-    const orderedAnchors = [...existingAnchors, anchor].sort((left, right) =>
+    const mergedAnchors = sameRepo
+      ? existingAnchors.map(existing => existing.repoDir === anchor.repoDir ? anchor : existing)
+      : [...existingAnchors, anchor];
+    const orderedAnchors = [...mergedAnchors].sort((left, right) =>
       (repoOrder.get(left.repoDir) ?? Number.MAX_SAFE_INTEGER) - (repoOrder.get(right.repoDir) ?? Number.MAX_SAFE_INTEGER));
     const deliveryAnchors = new Map(runtime.deliveryAnchors).set(task.id, orderedAnchors);
     return projectionWith(state, { ...runtime, deliveryAnchors });

@@ -29,6 +29,7 @@ import {
   matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
 } from './runtime-author-release-condition.js';
 import { resolveApprovedRepoBindings } from './contract-policy.js';
+import { nextRotatedSessionId } from './session-rotation.js';
 
 function empty(): BoardState {
   return {
@@ -664,6 +665,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         attempts: p.attempts ?? 0,
         heartbeats: p.heartbeats ?? [],
         sessionId: p.sessionId ?? 'kbn-' + p.id,
+        sessionRotations: p.sessionRotations ?? 0,
         reworkOfTaskId: p.reworkOfTaskId ?? null,
         resumeSessionId: p.resumeSessionId ?? null,
         reviewAttempt: p.reviewAttempt ?? 0,
@@ -682,11 +684,18 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       if (!ev.taskId) throw new Error('projection: session creation receipt without taskId');
       const task = state.tasks.get(ev.taskId);
       const chain = task ? state.chains.get(task.chainId) : undefined;
+      // Only the current session incarnation needs a creation receipt. Older
+      // incarnations keep their receipts as immutable history after a human
+      // rotates the card to a fresh session.
+      const priorReceipts = state.events.filter(prior => prior.taskId === ev.taskId
+        && prior.kind === 'task/session-created');
+      const currentReceiptExists = priorReceipts.some(prior =>
+        isRecord(prior.payload) && prior.payload['sessionId'] === task?.sessionId);
       if (!task || task.chainId !== ev.chainId || chain?.executionContractVersion !== 2
         || ev.author !== 'system' || !isRecord(payload)
         || Object.keys(payload).some(key => key !== 'sessionId' && key !== 'runtimeIdentity')
         || payload['sessionId'] !== task.sessionId || task.resumeSessionId !== null
-        || state.events.some(prior => prior.taskId === ev.taskId && prior.kind === 'task/session-created')) {
+        || currentReceiptExists) {
         throw new Error('projection: invalid or duplicate V2 session creation receipt');
       }
       const runtimeIdentityValue = payload['runtimeIdentity'];
@@ -714,6 +723,27 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
             + (anchorIssue?.code === 'anchor-missing-for-repo' ? `: ${anchorIssue.message}` : ''));
         }
       }
+      break;
+    }
+    case 'task/session-rotated': {
+      if (!ev.taskId) throw new Error('projection: session rotation without taskId');
+      const task = state.tasks.get(ev.taskId);
+      const payload = ev.payload;
+      if (!task || !isRecord(payload) || ev.author !== 'human'
+        || Object.keys(payload).sort().join(',') !== 'fromSessionId,reason,requestId,toSessionId'
+        || typeof payload['fromSessionId'] !== 'string' || payload['fromSessionId'] !== task.sessionId
+        || typeof payload['toSessionId'] !== 'string' || payload['toSessionId'] !== nextRotatedSessionId(task)
+        || typeof payload['requestId'] !== 'string' || payload['requestId'].trim().length === 0
+        || state.events.some(prior => prior.kind === 'task/session-rotated'
+          && isRecord(prior.payload) && prior.payload['requestId'] === payload['requestId'])
+        || typeof payload['reason'] !== 'string' || payload['reason'].trim().length === 0) {
+        throw new Error('projection: invalid session rotation event');
+      }
+      next.tasks = new Map(state.tasks).set(task.id, {
+        ...task,
+        sessionId: payload['toSessionId'],
+        sessionRotations: (task.sessionRotations ?? 0) + 1,
+      });
       break;
     }
     case 'task/claimed':
