@@ -41,4 +41,15 @@ describe('kanban failure routing', () => {
     expect(action).not.toContain('metadata.');
     expect(completionAction('contract-v2-true-failure', ['a'])).toContain('重验');
   });
+
+  it('points a refused unblock at the exact Ask Me approval instead of a dead end', () => {
+    const result = recoveryFor('kanban_unblock', task('blocked'),
+      'Revision rev-t_a_1-abcd awaits Ask Me approval in the owning top-level session (owner). '
+      + 'Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(rev-t_a_1-abcd) in that session');
+    expect(result.code).toBe('revision-approval-required');
+    expect(result.owner).toBe('human');
+    expect(result.nextAction).toContain('kanban_approve_tdd_revision(rev-t_a_1-abcd)');
+    expect(result.nextAction).toContain('Ask Me');
+    expect(result.doNot).toContain('绕过');
+  });
 });

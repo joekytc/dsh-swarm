@@ -1199,6 +1199,114 @@
   color: var(--dsh-kb-text-primary);
 }
 
+.dsh-kb-completion-receipt--decision {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.dsh-kb-completion-receipt__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 8px 10px 8px 12px;
+  box-sizing: border-box;
+}
+.dsh-kb-completion-receipt__toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dsh-kb-completion-receipt__toggle:hover .dsh-kb-completion-receipt__chevron {
+  color: var(--dsh-kb-text-primary);
+  border-color: var(--dsh-kb-text-tertiary);
+}
+.dsh-kb-completion-receipt__summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsh-kb-text-secondary);
+}
+.dsh-kb-completion-receipt__chevron {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid var(--dsh-kb-border);
+  border-radius: 999px;
+  color: var(--dsh-kb-text-tertiary);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.dsh-kb-completion-receipt__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(320px, 42vh);
+  padding: 10px 12px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid color-mix(in srgb, var(--dsh-kb-border) 70%, transparent);
+  line-height: 1.6;
+}
+.dsh-kb-completion-receipt__body[hidden] {
+  display: none;
+}
+.dsh-kb-completion-receipt__reason {
+  margin: 0;
+  color: var(--dsh-kb-text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-kb-completion-receipt__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--dsh-kb-text-secondary);
+}
+.dsh-kb-completion-receipt__meta p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-kb-completion-receipt__body .dsh-kb-decision {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--dsh-kb-blocked);
+  border-radius: var(--dsh-kb-radius-md);
+  background: color-mix(in srgb, var(--dsh-kb-blocked) 5%, transparent);
+}
+.dsh-kb-completion-receipt__body .dsh-kb-decision__title {
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.dsh-kb-completion-receipt__body .dsh-kb-decision p {
+  margin: 4px 0;
+  line-height: 1.55;
+}
+.dsh-kb-completion-receipt__body .dsh-kb-decision__options {
+  margin: 6px 0;
+}
+.dsh-kb-completion-receipt__body .dsh-kb-decision__options ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .dsh-kb-system-note {
   padding: 6px 10px;
   margin: 6px 0;

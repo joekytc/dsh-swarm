@@ -466,6 +466,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       expect(service.snapshotSync().contracts!.active.get(chain.id)?.planRef).toEqual(planRef);
       expect(service.snapshotSync().contracts!.revisionApprovals.has(candidate.id)).toBe(false);
       expect(ordinary).toMatchObject({ ok: false, code: "condition-unverified" });
+      expect((ordinary as { detail?: string }).detail).toContain(`kanban_approve_tdd_revision(${candidate.id})`);
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
       expect(service.snapshotSync().events).toEqual(pending.events);
       expect(block.payload.failureFact).toMatchObject({ disposition: "blocked", owner: "human-decision" });

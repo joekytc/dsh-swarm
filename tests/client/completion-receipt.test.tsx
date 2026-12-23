@@ -129,12 +129,71 @@ describe('conversation completion receipt', () => {
     const status = screen.getByRole('status', { name: '任务状态' });
     expect(status.textContent).toContain('待你决定');
     expect(status.textContent).not.toContain('执行失败');
+    fireEvent.click(screen.getByRole('button', { name: '展开待你决定详情' }));
     const decision = screen.getByRole('note', { name: '待你决定' });
     expect(decision.textContent).toContain('事实：');
     expect(decision.textContent).toContain('现有选项：');
     expect(decision.textContent).toContain('建议：');
     expect(decision.textContent).toContain('不处理的后果：');
     expect(decision.textContent).not.toContain('截止时间');
+  });
+
+  it('collapses a decision receipt to one summary line and expands it into a scrollable body', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'failed' });
+    board.events.push({
+      seq: 30, chainId: task.chainId, taskId: task.id, kind: 'task/failed',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 30,
+    });
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const status = screen.getByRole('status', { name: '任务状态' });
+    const toggle = screen.getByRole('button', { name: '展开待你决定详情' });
+    const bodyId = toggle.getAttribute('aria-controls')!;
+    const body = document.getElementById(bodyId)!;
+    // Collapsed: one line with the title and a truncated summary, the detail body hidden.
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.textContent).toContain('待你决定');
+    expect(toggle.textContent).toContain('plan-revision-required: needs approval');
+    expect(toggle.textContent).toContain('展开');
+    expect(status.className).not.toContain('dsh-kb-completion-receipt--expanded');
+    expect(body.hidden).toBe(true);
+    expect(body.textContent).toContain('事实：');
+    // The close button stays on the compact row and dismisses the whole receipt.
+    const close = screen.getByRole('button', { name: '关闭提示' });
+    expect(toggle.parentElement?.contains(close)).toBe(true);
+    // Expand: the body becomes visible with the full fact, options and consequence.
+    fireEvent.click(toggle);
+    expect(screen.getByRole('button', { name: '收起待你决定详情' }).getAttribute('aria-expanded')).toBe('true');
+    expect(body.hidden).toBe(false);
+    expect(body.textContent).toContain('整链状态：');
+    expect(body.textContent).toContain('当前等待：');
+    expect(body.textContent).toContain('下一步：');
+    expect(screen.getByRole('status', { name: '任务状态' }).className)
+      .toContain('dsh-kb-completion-receipt--expanded');
+    // Collapse again returns to the single summary line.
+    fireEvent.click(screen.getByRole('button', { name: '收起待你决定详情' }));
+    expect(body.hidden).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
+  });
+
+  it('keeps the collapsed decision summary on one line even when the reason is long', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'blocked' });
+    board.events.push({
+      seq: 30, chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+      payload: { reason: 'approved method cannot execute; '.repeat(20), category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 30,
+    });
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const toggle = screen.getByRole('button', { name: '展开待你决定详情' });
+    const summary = toggle.querySelector('.dsh-kb-completion-receipt__summary') as HTMLElement;
+    expect(summary.textContent).toContain('approved method cannot execute');
+    expect(toggle.textContent).toContain('展开');
+    expect(document.getElementById(toggle.getAttribute('aria-controls')!)!.hidden).toBe(true);
   });
 
   it('shows a model-unavailable interruption as system recovery rather than an empty human decision', () => {
@@ -172,10 +231,36 @@ describe('conversation completion receipt', () => {
         payload: { body: '[revision-request] candidateId=rev-receipt-7; waiting for Ask Me.' }, author: 'system', at: 31 },
     );
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    fireEvent.click(screen.getByRole('button', { name: '展开待你决定详情' }));
     const decision = screen.getByRole('note', { name: '待你决定' });
     expect(decision.textContent).toContain('待批准方法修订');
     expect(decision.textContent).toContain('kanban_approve_tdd_revision(rev-receipt-7)');
     expect(decision.textContent).not.toContain('等待 D 通过受控修订路径');
+  });
+
+  it('recovers a pending revision candidate from persisted events when the board has no contract index', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'blocked' });
+    const candidate = {
+      id: 'rev-from-events-1',
+      ref: { id: 'rev-from-events-1', revision: 1, digest: 'a'.repeat(64) },
+      artifact: { path: 'objects/c.json', sha256: 'b'.repeat(64), mediaType: 'application/json', complete: true },
+      requestingTaskId: task.id,
+    };
+    board.events.push(
+      { seq: 30, chainId: task.chainId, taskId: task.id, kind: 'contract/revision-requested',
+        payload: { candidate, oldRefs: {} }, author: 'system', at: 30 },
+      { seq: 31, chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+        payload: { reason: 'revision awaits approval', category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: { code: 'revision-approval-required', owner: 'human-decision', category: 'plan-revision-required' } },
+        author: 'd', at: 31 },
+    );
+    // No contracts on the board snapshot, exactly like the wire hydrate path.
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    fireEvent.click(screen.getByRole('button', { name: '展开待你决定详情' }));
+    const decision = screen.getByRole('note', { name: '待你决定' });
+    expect(decision.textContent).toContain('kanban_approve_tdd_revision(rev-from-events-1)');
   });
 
   it('shows system-managed waiting as a single dismissible error line', () => {

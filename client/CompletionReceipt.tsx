@@ -9,6 +9,7 @@ import {
   compactInterruptionReason, taskAttentionOf, taskDecisionOf, taskWaitingOf,
 } from './workflow-model.js';
 import { DecisionSummary } from './DecisionSummary.js';
+import { pendingRevisionFacts } from '../src/domain/block-recovery.js';
 
 interface CompletionReceiptProps {
   session: { sessionId: string };
@@ -17,6 +18,7 @@ interface CompletionReceiptProps {
 
 function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; suppliedStore?: BoardStore }) {
   const [dismissedNoticeKey, setDismissedNoticeKey] = useState<string | null>(null);
+  const [expandedNoticeKey, setExpandedNoticeKey] = useState<string | null>(null);
   const store = useMemo(() => suppliedStore ?? createBoardStore(), [sessionId, suppliedStore]);
   const snapshot = useKanbanBoard(store);
 
@@ -51,8 +53,20 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
   const chainAttention = chain
     ? chainAttentionKind(chain, chainTasks, board.events, value => value.id === task.id ? runtime : buildRuntimeView(board, value))
     : 'unknown';
+  const pendingRevisionMap = new Map<string, unknown[]>();
+  for (const request of board.contracts?.revisionRequests.values() ?? []) {
+    if (request.chainId !== task.chainId) continue;
+    if (board.contracts?.recoveries.get(`revision:${request.candidate.id}`)?.step !== 'requested') continue;
+    const list = pendingRevisionMap.get(request.taskId) ?? [];
+    list.push(request.candidate);
+    pendingRevisionMap.set(request.taskId, list);
+  }
+  for (const request of pendingRevisionFacts(board, task.chainId)) {
+    if (pendingRevisionMap.has(request.taskId)) continue;
+    pendingRevisionMap.set(request.taskId, [{ id: request.candidateId }]);
+  }
   const chainDecision = chain && chainProgress
-    ? chainDecisionOf(chain, board.events, chainTasks, chainAttention, chainProgress, null, acceptance, audit)
+    ? chainDecisionOf(chain, board.events, chainTasks, chainAttention, chainProgress, null, acceptance, audit, pendingRevisionMap)
     : null;
   const noticeKey = `${task.id}:${task.status}:${attention.kind}:${attention.reason ?? ''}`;
   const oneLineReceipt = (kind: 'error' | 'success' | 'info', icon: string, title: string, detail?: string) => {
@@ -68,14 +82,57 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
       </section>
     );
   };
-  const pendingRevisions = board.contracts
-    ? [...board.contracts.revisionRequests.values()].filter(request => request.chainId === task.chainId
-      && request.taskId === task.id
-      && board.contracts?.recoveries.get(`revision:${request.candidate.id}`)?.step === 'requested')
-    : [];
+  const pendingRevisions = pendingRevisionMap.get(task.id) ?? [];
   const decision = chainDecision ?? (attention.kind === 'human-decision'
     ? taskDecisionOf(task, board.events, attention, runtime, pendingRevisions)
     : null);
+  const decisionReceipt = (reason: string) => {
+    if (dismissedNoticeKey === noticeKey) return null;
+    const expanded = expandedNoticeKey === noticeKey;
+    const bodyId = `dsh-kb-decision-body-${task.id}`;
+    const summary = reason || '当前任务需要你做出业务决定。';
+    return (
+      <section
+        className={`dsh-kb-completion-receipt dsh-kb-completion-receipt--decision${expanded ? ' dsh-kb-completion-receipt--expanded' : ''}`}
+        role="status"
+        aria-label="任务状态"
+      >
+        <div className="dsh-kb-completion-receipt__row">
+          <button
+            type="button"
+            className="dsh-kb-completion-receipt__toggle"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            aria-label={expanded ? '收起待你决定详情' : '展开待你决定详情'}
+            onClick={() => setExpandedNoticeKey(expanded ? null : noticeKey)}
+          >
+            <span className="dsh-kb-completion-receipt__icon" aria-hidden="true">!</span>
+            <span className="dsh-kb-completion-receipt__text">
+              <strong>待你决定</strong>
+              <span className="dsh-kb-completion-receipt__summary">{summary}</span>
+            </span>
+            <span className="dsh-kb-completion-receipt__chevron" aria-hidden="true">{expanded ? '收起' : '展开'}</span>
+          </button>
+          <button
+            type="button"
+            className="dsh-kb-completion-receipt__close"
+            aria-label="关闭提示"
+            onClick={() => setDismissedNoticeKey(noticeKey)}
+          >
+            ×
+          </button>
+        </div>
+        <div id={bodyId} className="dsh-kb-completion-receipt__body" hidden={!expanded}>
+          <p className="dsh-kb-completion-receipt__reason">{summary}</p>
+          {decision ? <DecisionSummary decision={decision} showDiagnostic /> : null}
+          <div className="dsh-kb-completion-receipt__meta">
+            {chainLine}
+            {waitingLine}
+          </div>
+        </div>
+      </section>
+    );
+  };
   if (task.status === 'interrupted' && attention.kind === 'system') {
     const manualRecovery = runtime.v2 || runtime.actions.some(action => action.kind === 'continue');
     return oneLineReceipt('error', '!', manualRecovery ? '中断' : '系统处理中',
@@ -86,15 +143,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
   }
   if ((task.status === 'interrupted' || task.status === 'blocked' || task.status === 'done')
     && attention.kind === 'human-decision') {
-    return (
-      <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
-        <strong>待你决定</strong>
-        <p>{attention.reason || '当前任务需要你做出业务决定。'}</p>
-        {decision ? <DecisionSummary decision={decision} /> : null}
-        {chainLine}
-        {waitingLine}
-      </section>
-    );
+    return decisionReceipt(attention.reason || '当前任务需要你做出业务决定。');
   }
   if (task.status === 'blocked' && attention.kind === 'system') {
     if (runtime.v2) return oneLineReceipt('error', '!', '已阻塞', waiting.nextStep);
@@ -102,15 +151,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
   }
   if (task.status === 'failed') {
     if (attention.kind === 'human-decision') {
-      return (
-        <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
-          <strong>待你决定</strong>
-          <p>{attention.reason || '任务执行失败，需要你做出业务决定。'}</p>
-          {decision ? <DecisionSummary decision={decision} /> : null}
-          {chainLine}
-          {waitingLine}
-        </section>
-      );
+      return decisionReceipt(attention.reason || '任务执行失败，需要你做出业务决定。');
     }
     return attention.kind === 'system'
       ? oneLineReceipt('error', '!', '系统处理中', '无需操作')

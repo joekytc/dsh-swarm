@@ -546,6 +546,25 @@ describe('workflow model', () => {
     expect(decision!.options.join(' ')).not.toContain('等待 D 通过受控修订路径');
   });
 
+  it('derives the pending revision candidate from the event stream without a contract index', () => {
+    const state = workflowFixture();
+    const d = { ...state.tasks.get('t_d')!, status: 'blocked' as const };
+    state.tasks.set(d.id, d);
+    state.events.push(
+      { seq: 30, chainId: d.chainId, taskId: d.id, kind: 'contract/revision-requested',
+        payload: { candidate: { id: 'rev-events-only', ref: { id: 'rev-events-only', revision: 1, digest: 'a'.repeat(64) }, requestingTaskId: d.id } },
+        author: 'system', at: 30 },
+      { seq: 31, chainId: d.chainId, taskId: d.id, kind: 'task/blocked',
+        payload: { reason: 'the approved verification method cannot execute', category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: { code: 'revision-approval-required', owner: 'human-decision', category: 'plan-revision-required' } },
+        author: 'd', at: 31 },
+    );
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
+      .flatMap(chain => chain.tasks).find(item => item.task.id === d.id)!;
+    expect(view.decision).toMatchObject({ category: 'd-revision-approval' });
+    expect(view.decision!.options).toEqual(['在拥有者主会话调用 kanban_approve_tdd_revision(rev-events-only) 并通过 Ask Me 批准或拒绝']);
+  });
+
   it('keeps environment interruptions with a legal continue action out of business decisions', () => {
     const state = workflowFixture();
     const task = { ...state.tasks.get('t_d')!, status: 'interrupted' as const };

@@ -78,7 +78,18 @@ export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<
     return advise('human-disposition', 'human', (known ? '' : '写入结果未知，先对账。') + check,
       '确认未生效、条件已满足且人工给出非空 reason 后再试一次', '已生效、状态不明或再次失败就停止。');
   }
-  if (tool === 'kanban_unblock') return advise('human-disposition', 'human', '核对看板状态和审计原因，由用户决定是否仍需解除。', '任务仍 blocked 且获得人工决定');
+  if (tool === 'kanban_unblock') {
+    const candidate = /^Revision (\S+) awaits Ask Me/.exec(reason)?.[1];
+    if (candidate) {
+      return advise('revision-approval-required', 'human',
+        `该卡等待修订候选 ${candidate} 的 Ask Me 批准，普通解除不能代替批准：`
+        + `请在拥有者主会话调用 kanban_approve_tdd_revision(${candidate}) 并通过 Ask Me 批准或拒绝；`
+        + '拒绝或取消后候选仍保留，可重新发起同一次审批。',
+        '候选已批准并应用，或已被显式拒绝后重新提交候选',
+        '不要重复提交候选、绕过审批或改用别的入口解除同一张卡。');
+    }
+    return advise('human-disposition', 'human', '核对看板状态和审计原因，由用户决定是否仍需解除。', '任务仍 blocked 且获得人工决定');
+  }
   if (state === 'blocked') return advise('task-blocked', 'human', '核对 kanban_show 中的阻塞原因，报告所需处理，等待任务级解除。',
     '阻塞已解除且任务重新进入 running', '不要自行解锁或继续提交。');
   if (state === 'done' || state === 'archived') return advise('task-terminal', 'system', '核对 kanban_show 中已有交付和回执。', '当前卡不再重试', '不重复提交、发布或建卡。');

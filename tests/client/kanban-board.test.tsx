@@ -920,4 +920,45 @@ describe('KanbanBoard', () => {
     expect(document.body.textContent ?? '').not.toMatch(/请继续|解除阻塞|修字段|重跑/);
   });
 
+  it('hides the unblock action for a D card that waits for an Ask Me revision approval', () => {
+    history.replaceState({ kanbanTaskId: 't_d' }, '');
+    const fixture = workflowFixture();
+    const d = fixture.tasks.get('t_d')!;
+    fixture.runtime.adoptedChains.set('ch_running', { ...DEFAULT_RUNTIME_POLICY, blockedDispositionVersion: 1 });
+    fixture.tasks.set(d.id, { ...d, status: 'blocked', blockedEpochId: 'epoch-revision' });
+    fixture.events.push(
+      {
+        seq: 20, chainId: 'ch_running', taskId: d.id, kind: 'contract/revision-requested',
+        payload: {
+          candidate: {
+            id: 'rev-board-1',
+            ref: { id: 'rev-board-1', revision: 1, digest: 'a'.repeat(64) },
+            artifact: { path: 'objects/c.json', sha256: 'b'.repeat(64), mediaType: 'application/json', complete: true },
+            requestingTaskId: d.id,
+          },
+          oldRefs: {},
+        },
+        author: 'system', at: 2000,
+      },
+      {
+        seq: 21, chainId: 'ch_running', taskId: d.id, kind: 'task/blocked',
+        payload: {
+          reason: 'the approved verification method cannot execute',
+          category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: {
+            code: 'revision-approval-required', owner: 'human-decision', category: 'plan-revision-required',
+            nextAction: 'Review candidate rev-board-1 in the owning session using Ask Me before resuming D.',
+          },
+        },
+        author: 'd', at: 2001,
+      },
+    );
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
+    // The card waits for a human approval, so no ordinary release button may appear.
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
+    const decision = screen.getByRole('note', { name: '待你决定' });
+    expect(decision.textContent).toContain('待批准方法修订');
+    expect(decision.textContent).toContain('rev-board-1');
+  });
+
 });

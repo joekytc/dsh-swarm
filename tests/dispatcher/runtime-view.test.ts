@@ -119,6 +119,44 @@ describe('shared runtime view', () => {
     expect(view.actions.some(action => action.kind === 'continue')).toBe(false);
   });
 
+  it('offers no disposition for a blocked D card whose revision request still awaits Ask Me, using only persisted events', async () => {
+    const { service, chainId, taskId } = await chainFixture({ adopted: true });
+    // A pending revision request with only the event stream (the board wire carries events, not contracts).
+    const candidateDigest = 'a'.repeat(64);
+    const candidate = {
+      id: 'rev-t1-pending', ref: { id: 'rev-t1-pending', revision: 1, digest: candidateDigest },
+      artifact: { path: 'objects/candidate.json', sha256: 'b'.repeat(64), mediaType: 'application/json', complete: true },
+      requestingTaskId: taskId,
+      policyRef: { id: 'p', revision: 1, digest: 'c'.repeat(64) },
+      planRef: { id: 'plan', revision: 1, digest: 'd'.repeat(64) },
+      codeDigest: 'e'.repeat(64),
+    };
+    const events = [
+      ...service.snapshotSync().events,
+      {
+        seq: 90, chainId, taskId, kind: 'contract/revision-requested' as const,
+        payload: { candidate, oldRefs: { policyRef: candidate.policyRef, planRef: candidate.planRef }, codeDigest: candidate.codeDigest, taskId, chainId },
+        author: 'system' as const, at: Date.now(),
+      },
+      {
+        seq: 91, chainId, taskId, kind: 'task/blocked' as const,
+        payload: { reason: 'plan revision requested', category: 'plan-revision-required', owner: 'human-decision',
+          failureFact: { code: 'revision-approval-required', category: 'permission-denied', disposition: 'blocked',
+            owner: 'human-decision', confidence: 'verified', detail: 'plan revision requested', nextAction: 'Approve' } },
+        author: 'd' as const, at: Date.now(),
+      },
+    ];
+    const full = service.snapshotSync();
+    const task = full.tasks.get(taskId)!;
+    const fullState = { ...full, tasks: new Map(full.tasks).set(taskId, {
+      ...task, status: 'blocked' as const, blockedEpochId: 'epoch-1',
+    }), events };
+    const wireState = { ...fullState, contracts: undefined };
+    expect(buildRuntimeView(fullState, fullState.tasks.get(taskId)!).actions.some(action => action.kind === 'disposition')).toBe(false);
+    expect(buildRuntimeView(wireState, wireState.tasks.get(taskId)!).actions.some(action => action.kind === 'disposition')).toBe(false);
+    expect(buildRuntimeView(wireState, wireState.tasks.get(taskId)!).actions).toEqual([{ kind: 'none' }]);
+  });
+
   it('replays a historical chain but refuses admission-less creation, writes and deletion', async () => {
     const { service, taskId } = await chainFixture({ adopted: false, version: null });
     const state = await service.snapshot();

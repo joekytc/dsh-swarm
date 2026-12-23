@@ -7082,8 +7082,15 @@ export class KanbanService {
         failure = { ok: false, code: 'stale-block', detail: 'the task has a different current blocked epoch' };
         return null;
       }
-      if (pendingRevision(state, task)) {
-        failure = { ok: false, code: 'condition-unverified', detail: 'Pending revision requires Ask Me approval in the owning session.' };
+      const pendingRevisionId = pendingRevision(state, task);
+      if (pendingRevisionId) {
+        failure = {
+          ok: false, code: 'condition-unverified',
+          detail: `Revision ${pendingRevisionId} awaits Ask Me approval in the owning top-level session`
+            + (chain.ownerSessionId ? ` (${chain.ownerSessionId})` : '')
+            + `. Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(${pendingRevisionId}) `
+            + 'in that session to approve or decline the amendment, or leave the D card blocked.',
+        };
         return null;
       }
       const permittedKind = recoveryAdapter(state, task, blockEvent);

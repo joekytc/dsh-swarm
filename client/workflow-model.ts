@@ -5,6 +5,7 @@ import { acceptanceAppliesTo } from '../src/domain/human-acceptance.js';
 import type { GreenFailureEntry, Ref, RunAssessment, RunRecord } from '../src/domain/execution-contract.js';
 import { countReviewReworks, MAX_CONTRACT_REVIEW_REWORKS } from '../src/dispatcher/phase-model.js';
 import { buildRuntimeView, type RuntimeView, type RuntimeViewStopReason } from '../src/dispatcher/runtime-view.js';
+import { pendingRevisionFacts } from '../src/domain/block-recovery.js';
 import type { KanbanEvent } from '../src/domain/types.js';
 
 export type WorkflowLineState = 'complete' | 'active' | 'pending' | 'blocked';
@@ -1693,6 +1694,7 @@ export function chainDecisionOf(
   blockedSummary: string | null,
   acceptance: ChainAcceptanceView | null,
   audit: ChainWorkflowView['audit'],
+  revisionCandidatesByTask?: ReadonlyMap<string, readonly unknown[]>,
 ): DecisionView | null {
   const pendingAudit = audit !== null && !audit.confirmed && !audit.resolved;
   if (attention !== 'human-decision' && progressLabel !== '待审批' && progressLabel !== '待人工验收' && !pendingAudit) return null;
@@ -1751,7 +1753,7 @@ export function chainDecisionOf(
   const category = decisionCategoryOf(reason, first.status, null, chain.status, failure.category, failure.failureFactCode);
   const humanCount = humanTasks.filter(task => taskAttentionOf(task, events).kind === 'human-decision').length;
   if (category === 'd-revision-approval') {
-    const candidateId = pendingRevisionCandidateId(first, events, failure);
+    const candidateId = pendingRevisionCandidateId(first, events, failure, revisionCandidatesByTask?.get(first.id));
     const detail = dRevisionDecisionFact(candidateId);
     return decisionViewOf({
       category,
@@ -2016,6 +2018,10 @@ export function deriveWorkflowBoard(
     list.push(request.candidate);
     pendingRevisions.set(request.taskId, list);
   }
+  for (const request of pendingRevisionFacts(state)) {
+    if (pendingRevisions.has(request.taskId)) continue;
+    pendingRevisions.set(request.taskId, [{ id: request.candidateId }]);
+  }
   for (const chain of state.chains.values()) {
     const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chain.id);
     // 状态筛选：多选并集；空集合=默认视图（隐藏归档/中止链路）
@@ -2056,6 +2062,7 @@ export function deriveWorkflowBoard(
       : null;
     const chainDecision = chainDecisionOf(
       chain, state.events, chainTasks, chainAttention, chainProgress, blockedSummary(chain.id, state), acceptance, audit,
+      pendingRevisions,
     );
     const chainWaiting = chainWaitingOf({
       chain,

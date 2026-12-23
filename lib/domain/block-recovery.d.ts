@@ -14,7 +14,15 @@ export type BlockRecoveryKind = 'runtime-stale-reclaimed' | 'runtime-environment
 export declare function classifyBlockRecovery(reason: string, author: string): BlockRecoveryKind;
 /** Map the signed machine code to one recovery kind; free text is legacy-only fallback. */
 export declare function classifyRecoveryFact(code: string, reason: string, author: string): BlockRecoveryKind;
+export interface PendingRevisionFact {
+    candidateId: string;
+    candidateDigest: string;
+    chainId: string;
+    taskId: string;
+}
+export declare function pendingRevisions(state: Pick<BoardState, 'events'>): PendingRevisionFact[];
 export declare function pendingRevision(state: BoardState, task: Task): string | null;
+export declare function pendingRevisionFacts(state: Pick<BoardState, 'events'>, chainId?: string, taskId?: string): PendingRevisionFact[];
 /** Locate the exact task/blocked event atomically emitted with one revision request. */
 export declare function revisionRequestBlockEvent(state: BoardState, candidateId: string): KanbanEvent | null;
 /** A recheck may be offered before its live probe succeeds. It grants no authority. */

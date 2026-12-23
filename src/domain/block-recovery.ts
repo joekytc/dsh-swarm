@@ -68,14 +68,80 @@ export function classifyRecoveryFact(
   return classifyBlockRecovery(reason, author);
 }
 
-export function pendingRevision(state: BoardState, task: Task): string | null {
-  if (task.status !== 'blocked' || task.assignee !== 'd' || task.mode !== 'execute' || !state.contracts) return null;
-  for (const request of state.contracts.revisionRequests.values()) {
-    if (request.chainId !== task.chainId || request.taskId !== task.id) continue;
-    const id = request.candidate.id;
-    if (state.contracts.recoveries.get('revision:' + id)?.step === 'requested') return id;
+export interface PendingRevisionFact {
+  candidateId: string;
+  candidateDigest: string;
+  chainId: string;
+  taskId: string;
+}
+
+function pendingRevisionsFromEvents(events: readonly KanbanEvent[]): PendingRevisionFact[] {
+  const requested = new Map<string, PendingRevisionFact>();
+  for (const event of events) {
+    if (event.kind === 'contract/revision-requested') {
+      const candidate = event.payload['candidate'];
+      if (!isPlainRecord(candidate)) continue;
+      const id = candidate['id'];
+      const taskId = candidate['requestingTaskId'];
+      const ref = candidate['ref'];
+      if (typeof id !== 'string' || !id || typeof taskId !== 'string' || taskId !== event.taskId
+        || !isPlainRecord(ref) || ref['id'] !== id || typeof ref['digest'] !== 'string') continue;
+      if (!requested.has(id)) {
+        requested.set(id, { candidateId: id, candidateDigest: ref['digest'], chainId: event.chainId, taskId });
+      }
+      continue;
+    }
+    if (event.kind === 'contract/recovery-checkpoint') {
+      const checkpoint = event.payload['checkpoint'];
+      if (!isPlainRecord(checkpoint) || checkpoint['step'] === 'requested') continue;
+      const requestId = checkpoint['requestId'];
+      if (typeof requestId === 'string' && requestId.startsWith('revision:')) {
+        requested.delete(requestId.slice('revision:'.length));
+      }
+    }
   }
-  return null;
+  return [...requested.values()];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The pending D revision requests derived from the persisted event stream.
+ *
+ * The board wire carries events, not the full contract index, so this is the
+ * one source for "this D card waits for Ask Me": the server control service
+ * and the board both read it, and neither can downgrade the wait into an
+ * ordinary continuation.
+ */
+const pendingRevisionCache = new WeakMap<readonly KanbanEvent[], { length: number; lastSeq: number; facts: PendingRevisionFact[] }>();
+
+export function pendingRevisions(state: Pick<BoardState, 'events'>): PendingRevisionFact[] {
+  const cached = pendingRevisionCache.get(state.events);
+  const lastSeq = state.events.at(-1)?.seq ?? -1;
+  if (cached && cached.length === state.events.length && cached.lastSeq === lastSeq) return cached.facts;
+  const facts = pendingRevisionsFromEvents(state.events);
+  pendingRevisionCache.set(state.events, { length: state.events.length, lastSeq, facts });
+  return facts;
+}
+
+export function pendingRevision(state: BoardState, task: Task): string | null {
+  if (task.status !== 'blocked' || task.assignee !== 'd' || task.mode !== 'execute') return null;
+  return pendingRevisions(state)
+    .find(request => request.chainId === task.chainId && request.taskId === task.id)?.candidateId ?? null;
+}
+
+export function pendingRevisionFacts(
+  state: Pick<BoardState, 'events'>,
+  chainId?: string,
+  taskId?: string,
+): PendingRevisionFact[] {
+  const facts = pendingRevisions(state);
+  if (chainId === undefined && taskId === undefined) return facts;
+  return facts.filter(request =>
+    (chainId === undefined || request.chainId === chainId)
+    && (taskId === undefined || request.taskId === taskId));
 }
 
 
