@@ -574,6 +574,109 @@ describe('KanbanService contract failure admission', () => {
     } finally { await f.dispose(); }
   });
 
+  it('exhausts each newly granted GREEN window and keeps the next continuation reachable after replay', async () => {
+    const f = await contractServiceFixture({
+      extraRuns: [{
+        id: 'green-window-prior-run', requestId: 'green-window-prior-request',
+        assessmentId: 'green-window-prior-assessment',
+      }],
+      priorDebits: 1,
+      budgetLimit: 1,
+      runtimeAdopted: true,
+    });
+    try {
+      const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.taskId };
+      const exhausted = await f.service.recordContractFailure(f.run.id, f.assessment.id, 'obligation-a');
+      expect(exhausted).toMatchObject({ limit: 1, decision: 'human-decision-required' });
+      let state = f.service.snapshotSync();
+      const firstInterruption = [...state.runtime.interruptions.values()].find(value => value.code === 'green-limit');
+      expect(firstInterruption).toBeDefined();
+      expect(state.tasks.get(f.taskId)?.status).toBe('interrupted');
+
+      const firstContinue = await runtimeControlFor(f.service).continueFromBoard({
+        requestId: 'green-window-continue-1', target, expectedInterruptionId: firstInterruption!.id,
+      }, quiescenceHostStub());
+      expect(firstContinue).toMatchObject({ ok: true, delivery: 'dispatch' });
+      if (!firstContinue.ok) throw new Error('first GREEN continuation did not open a round');
+      const identityB = await f.service.reserveRuntimeAttempt(target, firstContinue.roundId);
+      await f.service.activateRuntimeAttempt(identityB, 2, 1, 100, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      expect(f.service.currentGreenFailureBudget(f.chainId, 'obligation-a'))
+        .toEqual({ count: 0, limit: 1, reservedCount: 0 });
+
+      const selectedFiles = ['tests/a.test.ts'];
+      const requestId = 'green-window-b-request';
+      const resolved = {
+        request: {
+          requestId, chainId: f.chainId, taskId: f.taskId, itemId: f.f.item.id, origin: 'd-gate' as const,
+          expectedPolicyRef: f.f.policy.ref, expectedPlanRef: f.f.plan.ref, selectedFiles,
+        },
+        argv: f.run.argv, cwd: f.run.cwd, command: 'npm test', sourceArtifacts: [], selectedFiles,
+        environmentRef: f.run.stdout,
+      };
+      const guard = { identity: identityB, requestId };
+      const budget = f.service.currentGreenFailureBudget(f.chainId, 'obligation-a')!;
+      await f.service.appendContractEvent({
+        type: 'contract/run-requested', chainId: f.chainId, request: resolved,
+        before: f.run.before, requestedAt: 10, effectiveTimeoutMs: 1000,
+      }, f.taskId, {
+        ...guard,
+        budgetSnapshot: [{ obligationId: 'obligation-a', ...budget }],
+      });
+      const pending = f.service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
+      await f.service.appendContractEvent({
+        type: 'contract/run-checkpoint', chainId: f.chainId,
+        pending: { ...pending, state: 'running' },
+      }, f.taskId, guard);
+      const run = {
+        ...f.run, id: 'green-window-b-run', requestId, chainId: f.chainId, taskId: f.taskId,
+        sessionId: f.run.sessionId, process: { ...f.run.process, exitCode: 1 },
+        startedAt: 12, endedAt: 13,
+      };
+      await f.service.appendContractEvent({
+        type: 'contract/run-recorded', chainId: f.chainId, run,
+      }, f.taskId, guard);
+      const assessment = {
+        id: 'green-window-b-assessment', runId: run.id, category: 'true-test-failure' as const,
+        producer: 'system-adapter' as const, failureObligationIds: ['obligation-a'],
+        authorTaskId: null, authorSessionId: run.sessionId, caseCount: 1,
+        observedFiles: selectedFiles,
+        evidenceRefs: [{ id: 'green-window-b-evidence', artifact: run.stdout }],
+        explanation: 'The system adapter observed a real assertion failure in the newly granted window.',
+      };
+      await f.service.appendContractEvent({
+        type: 'contract/run-assessed', chainId: f.chainId, assessment,
+      }, null, guard);
+
+      state = f.service.snapshotSync();
+      const secondInterruption = [...state.runtime.interruptions.values()]
+        .find(value => value.code === 'green-limit' && value.id !== firstInterruption!.id);
+      expect(secondInterruption).toMatchObject({ identity: identityB, target });
+      expect(secondInterruption!.evidenceRefs).toContain('quality-obligation:obligation-a');
+      expect(state.tasks.get(f.taskId)?.status).toBe('interrupted');
+      expect(buildRuntimeView(state, state.tasks.get(f.taskId)!).actions).toContainEqual(
+        expect.objectContaining({ kind: 'continue', interruptionId: secondInterruption!.id }),
+      );
+
+      const secondContinue = await runtimeControlFor(f.service).continueFromBoard({
+        requestId: 'green-window-continue-2', target, expectedInterruptionId: secondInterruption!.id,
+      }, quiescenceHostStub());
+      expect(secondContinue).toMatchObject({ ok: true, delivery: 'dispatch' });
+      state = f.service.snapshotSync();
+      expect([...state.runtime.qualityWindows.values()]
+        .filter(window => window.chainId === f.chainId && window.scope.kind === 'green')).toHaveLength(3);
+      expect(f.service.currentGreenFailureBudget(f.chainId, 'obligation-a'))
+        .toEqual({ count: 0, limit: 1, reservedCount: 0 });
+      expect(state.tasks.get(f.taskId)?.status).toBe('ready');
+
+      const replay = new KanbanService(new FileEventStore(f.f.tempDir));
+      expect(replay.snapshotSync().tasks.get(f.taskId)?.status).toBe('ready');
+      expect(replay.currentGreenFailureBudget(f.chainId, 'obligation-a'))
+        .toEqual({ count: 0, limit: 1, reservedCount: 0 });
+    } finally { await f.dispose(); }
+  });
+
   it('atomically admits only the current B window and rejects an old A attempt before a new GREEN request', async () => {
     const f = await contractServiceFixture({ budgetLimit: 1, runtimeAdopted: true });
     try {

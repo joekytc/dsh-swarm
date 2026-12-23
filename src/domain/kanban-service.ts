@@ -67,7 +67,10 @@ import {
 } from './runtime-author-release-condition.js';
 import {
   activeRuntimeQualityContract,
+  countRuntimeGreenWindowFailures,
+  countRuntimeGreenWindowReservations,
   copyRuntimePolicy,
+  currentRuntimeGreenQualityWindow,
   currentRuntimeReworkQualityWindow,
   deliveryAnchorsForTask,
   deliveryAnchorForRepo,
@@ -81,6 +84,9 @@ import {
   runtimeBlockedDispositionQuiescenceDigest,
   deliveryAnchorSourceIssue, hasTaskRuntimeHistory,
   runtimeContinuationQuiescenceIssue,
+  runtimeExhaustedGreenWindows,
+  runtimeGreenWindowForRun,
+  runtimeLimitGateState,
   runtimeOrchestrationTargetIsCurrent,
   runtimeQualityScopeForInterruption as deriveRuntimeQualityScope,
   runtimeReworkWindowUsage,
@@ -204,91 +210,16 @@ export function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok
   return 'runtime-assembly';
 }
 
-function currentGreenQualityWindow(state: BoardState, chainId: string, obligationId: string): RuntimeQualityWindow | undefined {
-  const active = state.contracts?.active.get(chainId);
-  if (!active?.planRef) return undefined;
-  const policyRef = contractRefKey(active.policyRef);
-  const planRef = contractRefKey(active.planRef);
-  return [...state.runtime.qualityWindows.values()]
-    .filter(window => window.chainId === chainId && window.scope.kind === 'green'
-      && window.scope.obligationId === obligationId
-      && window.policyRef === policyRef && window.planRef === planRef)
-    .sort((left, right) => right.startingSeq - left.startingSeq)[0];
-}
-
-function countGreenFailuresForWindow(
-  state: BoardState,
-  window: RuntimeQualityWindow,
-  entries: readonly GreenFailureEntry[] = [...(state.contracts?.failureLedger.values() ?? [])],
-): number {
-  if (window.scope.kind !== 'green') return 0;
-  const obligationId = window.scope.obligationId;
-  const windowRunRequests = new Set([...state.runtime.qualityRunBindings.values()]
-    .filter(binding => binding.windowIds.includes(window.id))
-    .map(binding => binding.runId));
-  const windowRunIds = new Set([...(state.contracts?.runs.values() ?? [])]
-    .filter(run => windowRunRequests.has(run.requestId))
-    .map(run => run.id));
-  const debits = new Map(entries.filter(entry => entry.action === 'debit').map(entry => [entry.id, entry]));
-  const scoped = entries.filter(entry => {
-    if (entry.chainId !== window.chainId || entry.obligationId !== obligationId) return false;
-    if (entry.action === 'debit') return windowRunIds.has(entry.runId);
-    const debit = debits.get(entry.debitId ?? '');
-    return !!debit && windowRunIds.has(debit.runId);
-  });
-  return countTrueGreenFailures(scoped, window.chainId, obligationId);
-}
-
-/** A bound GREEN request reserves capacity until its result is resolved and any true-failure
- *  obligations have their durable debit. This prevents independent adapter instances from
- *  spending the same last failure slot concurrently. */
-function countOutstandingGreenRunReservations(state: BoardState, window: RuntimeQualityWindow): number {
-  const contracts = state.contracts;
-  if (!contracts || window.scope.kind !== 'green') return 0;
-  const runsByRequest = new Map([...contracts.runs.values()].map(run => [run.requestId, run]));
-  const assessmentsByRun = new Map([...contracts.assessments.values()].map(assessment => [assessment.runId, assessment]));
-  const debited = new Set([...contracts.failureLedger.values()]
-    .filter(entry => entry.action === 'debit')
-    .map(entry => JSON.stringify([entry.runId, entry.obligationId])));
-  let count = 0;
-  for (const binding of state.runtime.qualityRunBindings.values()) {
-    if (!binding.windowIds.includes(window.id)) continue;
-    const request = contracts.pendingRuns.get(binding.runId)?.request.request;
-    const run = runsByRequest.get(binding.runId);
-    if ((request?.origin ?? run?.origin) !== 'd-gate') continue;
-    if (!run) {
-      count++;
-      continue;
-    }
-    const assessment = assessmentsByRun.get(run.id);
-    if (!assessment) {
-      count++;
-      continue;
-    }
-    if (assessment.failureObligationIds.includes(window.scope.obligationId)
-      && !debited.has(JSON.stringify([run.id, window.scope.obligationId]))) count++;
-  }
-  return count;
-}
-
-function greenWindowForRun(state: BoardState, run: RunRecord, obligationId: string): RuntimeQualityWindow | undefined {
-  const binding = state.runtime.qualityRunBindings.get(run.requestId);
-  if (!binding) return undefined;
-  return binding.windowIds.map(id => state.runtime.qualityWindows.get(id))
-    .find((window): window is RuntimeQualityWindow => !!window && window.chainId === run.chainId
-      && window.scope.kind === 'green' && window.scope.obligationId === obligationId);
-}
-
 function currentGreenFailureBudget(
   state: BoardState,
   chainId: string,
   obligationId: string,
 ): { count: number; limit: number; reservedCount: number } | null {
-  const window = currentGreenQualityWindow(state, chainId, obligationId);
+  const window = currentRuntimeGreenQualityWindow(state, chainId, obligationId);
   if (window) return {
-    count: countGreenFailuresForWindow(state, window),
+    count: countRuntimeGreenWindowFailures(state, window),
     limit: window.limit,
-    reservedCount: countOutstandingGreenRunReservations(state, window),
+    reservedCount: countRuntimeGreenWindowReservations(state, window),
   };
   if (state.runtime.adoptedChains.has(chainId)) return null;
   const contracts = state.contracts;
@@ -2382,7 +2313,7 @@ export class KanbanService {
         reject('obligation is not part of the persisted plan binding');
       }
       if (!assessment!.failureObligationIds.includes(obligationId)) reject('assessment does not establish a true failure for ' + obligationId);
-      const window = greenWindowForRun(state, run!, obligationId);
+      const window = runtimeGreenWindowForRun(state, run!, obligationId);
       const limit = window?.limit ?? contracts!.budgetLimits.get(`${run!.chainId}:${obligationId}`);
       if (!Number.isSafeInteger(limit) || limit! <= 0) reject('frozen obligation budget limit is missing or invalid');
       const duplicate = [...contracts!.failureLedger.values()].find(entry => entry.action === 'debit'
@@ -2411,7 +2342,7 @@ export class KanbanService {
         ledger.push(entry);
       }
       const count = window
-        ? countGreenFailuresForWindow(state, window, ledger)
+        ? countRuntimeGreenWindowFailures(state, window, ledger)
         : countTrueGreenFailures(ledger, run!.chainId, obligationId);
       results.push({ entry, count, limit: limit!, decision: greenBudgetDecision(count, limit!) });
     }
@@ -2428,18 +2359,39 @@ export class KanbanService {
     if (!exhausted.length) return { admissions: results, events };
     const currentTask = state.tasks.get(run!.taskId);
     if (!currentTask) throw new Error('contract failure admission task is unavailable');
-    const detail = 'contract true-green failure budget exhausted: ' + exhausted
-      .map(value => `${value.count}/${value.limit} for ${value.entry.obligationId}`).join(', ');
     if (state.runtime.adoptedChains.has(run!.chainId)) {
-      if (lateBoundRun) return { admissions: results, events };
+      const activeExhausted = exhausted.filter(value => {
+        const runWindow = runtimeGreenWindowForRun(state, run!, value.entry.obligationId);
+        const currentWindow = currentRuntimeGreenQualityWindow(state, run!.chainId, value.entry.obligationId);
+        return !!runWindow && !!currentWindow && runWindow.id === currentWindow.id
+          && currentWindow.limit > 0 && value.count >= currentWindow.limit;
+      });
+      // A late result that only debits an already-superseded window is history.
+      // Exhaustion of the current active window still has to stop the live attempt.
+      if (!activeExhausted.length) return { admissions: results, events };
       const target = { kind: 'task' as const, chainId: run!.chainId, taskId: run!.taskId };
       const live = this.activeRuntimeAttempt(state, target);
-      if (!live || live.identity.sessionId !== run!.sessionId) {
+      if (!live) {
+        if (lateBoundRun) return { admissions: results, events };
+        return reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
+      }
+      if (!lateBoundRun && live.identity.sessionId !== run!.sessionId) {
         return reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
       }
       const verifiedIdentity = live.identity;
-      const evidenceRefs = [...assessment!.evidenceRefs.map(value => value.id),
-        ...exhausted.map(value => `quality-obligation:${value.entry.obligationId}`)];
+      const detail = 'contract true-green failure budget exhausted: ' + activeExhausted
+        .map(value => `${value.count}/${value.limit} for ${value.entry.obligationId}`).join(', ');
+      const evidenceRefs = [...new Set([
+        ...assessment!.evidenceRefs.map(value => value.id),
+        ...activeExhausted.flatMap(value => {
+          const window = runtimeGreenWindowForRun(state, run!, value.entry.obligationId)
+            ?? currentRuntimeGreenQualityWindow(state, run!.chainId, value.entry.obligationId);
+          return [
+            `quality-obligation:${value.entry.obligationId}`,
+            ...(window ? [`quality-window:${window.id}`] : []),
+          ];
+        }),
+      ])];
       const interruption: RuntimeInterruption = {
         id: randomUUID(), identity: verifiedIdentity, target, code: 'green-limit', category: 'real-quality-failure',
         source: 'gate', confidence: 'verified', detail, evidenceRefs,
@@ -2453,7 +2405,11 @@ export class KanbanService {
         chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/interrupted',
         payload: { ...interruption }, author: 'system', at: Date.now(),
       });
-    } else events.push(this.blockedEvent(currentTask, detail, 'system',
+      return { admissions: results, events };
+    }
+    const detail = 'contract true-green failure budget exhausted: ' + exhausted
+      .map(value => `${value.count}/${value.limit} for ${value.entry.obligationId}`).join(', ');
+    events.push(this.blockedEvent(currentTask, detail, 'system',
       signedFailureFact('real-quality-failure', 'green-failure-budget-exhausted', detail,
         'Review the exhausted verification budget and decide whether to grant a finite window or adjust scope.')));
     return { admissions: results, events };
@@ -2534,12 +2490,12 @@ export class KanbanService {
     const identity = this.currentRuntimeIdentityForTask(taskId, sessionId);
     if (!identity) return null;
     const state = this.state;
-    const window = currentGreenQualityWindow(state, identity.target.chainId, obligationId);
+    const window = currentRuntimeGreenQualityWindow(state, identity.target.chainId, obligationId);
     if (!window) return null;
     return {
-      count: countGreenFailuresForWindow(state, window),
+      count: countRuntimeGreenWindowFailures(state, window),
       limit: window.limit,
-      reservedCount: countOutstandingGreenRunReservations(state, window),
+      reservedCount: countRuntimeGreenWindowReservations(state, window),
       identity,
     };
   }
@@ -2700,7 +2656,7 @@ export class KanbanService {
         const item = plan.body.items.find(value => value.id === request.itemId && value.method === 'automated');
         if (!item) throw new Error('runtime quality run binding references a non-automated plan item');
         const windows = item.obligationIds.flatMap(obligationId => {
-          const window = currentGreenQualityWindow(state, chain.id, obligationId);
+          const window = currentRuntimeGreenQualityWindow(state, chain.id, obligationId);
           return window ? [window] : [];
         });
         if (runtimeGuard && request.origin === 'd-gate') {
@@ -2712,10 +2668,10 @@ export class KanbanService {
             throw new Error('runtime GREEN request has no complete window budget snapshot');
           }
           for (const value of snapshot) {
-            const window = currentGreenQualityWindow(state, chain.id, value.obligationId);
+            const window = currentRuntimeGreenQualityWindow(state, chain.id, value.obligationId);
             if (!window) throw new Error('runtime GREEN budget changed before run request commit');
-            const currentCount = countGreenFailuresForWindow(state, window);
-            const currentReserved = countOutstandingGreenRunReservations(state, window);
+            const currentCount = countRuntimeGreenWindowFailures(state, window);
+            const currentReserved = countRuntimeGreenWindowReservations(state, window);
             if (value.limit !== window.limit || value.count !== currentCount || value.reservedCount !== currentReserved) {
               throw new Error('runtime GREEN budget changed before run request commit');
             }
@@ -5111,9 +5067,14 @@ export class KanbanService {
   }): Promise<void> {
     const target: RuntimeTargetOrchestration = { kind: 'orchestration', chainId: input.chainId, phase: input.role };
     const targetKey = runtimeTargetKey(target);
-    const evidenceRefs = [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`];
     await this.emitBatch(state => {
       if (!state.runtime.adoptedChains.has(input.chainId)) return null;
+      const window = currentRuntimeReworkQualityWindow(state, input.chainId, input.role, input.reviewRootId);
+      if (!window) throw new Error('rework-limit: exhausted rework window is unavailable under the active contract');
+      if (runtimeReworkWindowUsage(state, window.id, input.reviewRootId) < window.limit) {
+        throw new Error('rework-limit: rework window is not exhausted under the active contract');
+      }
+      const evidenceRefs = [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`, `quality-window:${window.id}`];
       const current = state.runtime.currentByTarget.get(targetKey);
       if (current?.interruptionId) {
         const prior = state.runtime.interruptions.get(current.interruptionId);
@@ -5130,7 +5091,7 @@ export class KanbanService {
           && runtimeTargetKey(candidate.identity.target) === targetKey)
         : undefined;
       const identity = attempt?.identity;
-      if (identity && attempt?.status === 'active') {
+      if (identity && (attempt?.status === 'active' || attempt?.status === 'reserved')) {
         const at = Date.now();
         return [
           {
@@ -5151,6 +5112,16 @@ export class KanbanService {
             author: 'system', at,
           },
         ];
+      }
+      if (identity && attempt?.status === 'settled') {
+        return [{
+          chainId: input.chainId, taskId: null, kind: 'runtime/interrupted',
+          payload: {
+            id: randomUUID(), identity, target, code: 'rework-limit', category: 'real-quality-failure',
+            source: 'gate', confidence: 'verified', detail: input.detail, evidenceRefs,
+          },
+          author: 'system', at: Date.now(),
+        }];
       }
       // After a trusted rework-window continuation, V can create the next rework
       // cycle directly without starting a fresh model turn in the resumed round.
@@ -5303,7 +5274,15 @@ export class KanbanService {
         result = { ok: false, code: 'stale-interruption', detail: 'the persisted interruption does not match the requested target' };
         return null;
       }
-      const expectedQualityScope = this.runtimeQualityScopeForInterruption(target, input.expectedInterruptionId);
+      const limitGate = interruption.code === 'green-limit' || interruption.code === 'rework-limit'
+        ? runtimeLimitGateState(state, target, interruption) : null;
+      if (limitGate?.status === 'invalid') {
+        result = { ok: false, code: 'stale-interruption', detail: 'the persisted quality limit has no valid finite-window continuation under the active contract' };
+        return null;
+      }
+      const expectedQualityScope = limitGate
+        ? limitGate.scope
+        : this.runtimeQualityScopeForInterruption(target, input.expectedInterruptionId);
       const requestedQualityScope = [...authority.qualityScope].sort();
       if (JSON.stringify(expectedQualityScope) !== JSON.stringify(requestedQualityScope)
         || (requestedQualityScope.length > 0 && authority.origin !== 'board' && authority.origin !== 'main-user' && authority.origin !== 'role-user')) {
@@ -5409,8 +5388,10 @@ export class KanbanService {
               return null;
             }
             const limit = contracts.budgetLimits.get(`${target.chainId}:${obligationId}`);
+            const currentWindow = currentRuntimeGreenQualityWindow(state, target.chainId, obligationId);
             if (!Number.isSafeInteger(limit) || limit! <= 0
-              || countTrueGreenFailures([...contracts.failureLedger.values()], target.chainId, obligationId) < limit!) {
+              || !currentWindow || currentWindow.limit !== limit
+              || countRuntimeGreenWindowFailures(state, currentWindow) < currentWindow.limit) {
               result = { ok: false, code: 'stale-interruption', detail: `GREEN obligation ${obligationId} is no longer exhausted under the current contract` };
               return null;
             }
@@ -6205,9 +6186,22 @@ export class KanbanService {
             if (!live) {
               throw new Error('green-failure-budget-exhausted: current V2 runtime attempt is unavailable; refusing to claim a successful or blocked disposition');
             }
+            const failedObligations = new Set(result.outcome.paths);
+            const exhaustedWindows = runtimeExhaustedGreenWindows(this.state, t.chainId)
+              .filter(value => failedObligations.has(value.obligationId));
+            if (!exhaustedWindows.length) {
+              throw new Error('green-failure-budget-exhausted: no current exhausted GREEN window is bound to the active contract; refresh the contract window and retry');
+            }
+            const evidenceRefs = [...new Set([
+              ...result.outcome.evidenceRefs,
+              ...exhaustedWindows.flatMap(value => [
+                `quality-obligation:${value.obligationId}`,
+                `quality-window:${value.windowId}`,
+              ]),
+            ])];
             await this.interruptRuntime(live.identity, {
               id: randomUUID(), identity: live.identity, target, code: 'green-limit', category: 'real-quality-failure',
-              source: 'gate', confidence: 'verified', detail: reason, evidenceRefs: [],
+              source: 'gate', confidence: 'verified', detail: reason, evidenceRefs,
             });
             throw new Error(reason);
           }

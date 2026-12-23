@@ -1,5 +1,5 @@
 import type { AuditEvidence, BoardState, Chain, Task } from '../src/domain/types.js';
-import { countTrueGreenFailures } from '../src/domain/contract-budget.js';
+import { countGreenWindowTrueFailures, countTrueGreenFailures } from '../src/domain/contract-budget.js';
 import { canonicalDigest } from '../src/domain/execution-contract.js';
 import { acceptanceAppliesTo } from '../src/domain/human-acceptance.js';
 import type { GreenFailureEntry, Ref, RunAssessment, RunRecord } from '../src/domain/execution-contract.js';
@@ -240,8 +240,19 @@ function latestPlanAdoption(events: readonly KanbanEvent[], chainId: string): Pl
     || !(event.payload['expectedPlanRef'] === null || refOf(event.payload['expectedPlanRef']))
     || !Array.isArray(event.payload['basisRefs']) || event.payload['basisRefs'].length === 0
     || !event.payload['basisRefs'].every(nonBlank)) return null;
-  const policyRef = refOf(event.payload['expectedPolicyRef']);
+  const expectedPolicyRef = refOf(event.payload['expectedPolicyRef']);
   const planRef = refOf(event.payload['planRef']);
+  const priorPlanRef = event.payload['expectedPlanRef'] === null ? null : refOf(event.payload['expectedPlanRef']);
+  let policyRef = expectedPolicyRef;
+  if (priorPlanRef) {
+    const proposed = [...events].reverse().find(candidate => {
+      if (candidate.chainId !== chainId || candidate.kind !== 'contract/plan-proposed' || !isRecord(candidate.payload)) return false;
+      const plan = candidate.payload['plan'];
+      return isRecord(plan) && refOf(plan['ref']) !== null && sameRef(refOf(plan['ref'])!, planRef!);
+    });
+    const plan = proposed && isRecord(proposed.payload) && isRecord(proposed.payload['plan']) ? proposed.payload['plan'] : null;
+    policyRef = plan && isRecord(plan['body']) ? refOf(plan['body']['policyRef']) : null;
+  }
   const budget = event.payload['budgetSnapshot'];
   const rawBindings = event.payload['obligationBindings'];
   if (!policyRef || !planRef || !isRecord(budget) || !Array.isArray(rawBindings)) return null;
@@ -676,6 +687,77 @@ function runStatusOf(
   return 'unknown';
 }
 
+function contractRefKeyOf(ref: Ref): string {
+  return `${ref.id}@${ref.revision}:${ref.digest}`;
+}
+
+type ClientGreenWindow = {
+  id: string;
+  obligationId: string;
+  policyRef: string;
+  planRef: string;
+  limit: number;
+  startingSeq: number;
+  seq: number;
+};
+
+function clientGreenWindowsOf(events: readonly KanbanEvent[], chainId: string): ClientGreenWindow[] | null {
+  const windows: ClientGreenWindow[] = [];
+  for (const event of events) {
+    if (event.chainId !== chainId || event.kind !== 'runtime/quality-extension-granted') continue;
+    if (!hasExactKeys(event.payload, ['window', 'controlRef', 'expectedContractRefs'])
+      || !isRecord(event.payload['window'])) return null;
+    const window = event.payload['window'];
+    if (!isRecord(window) || !isRecord(window['scope'])) return null;
+    if (window['scope']['kind'] !== 'green') continue;
+    if (!hasKeys(window, ['id', 'chainId', 'scope', 'grantRef', 'policyRef', 'planRef', 'limit', 'startingSeq', 'createdByControlId'])
+      || window['chainId'] !== chainId || !nonBlank(window['id']) || !nonBlank(window['policyRef'])
+      || !nonBlank(window['planRef']) || !nonBlank(window['scope']['obligationId'])
+      || !Number.isSafeInteger(window['limit']) || (window['limit'] as number) <= 0
+      || !Number.isFinite(window['startingSeq'])) return null;
+    windows.push({
+      id: window['id'],
+      obligationId: window['scope']['obligationId'],
+      policyRef: window['policyRef'],
+      planRef: window['planRef'],
+      limit: window['limit'] as number,
+      startingSeq: window['startingSeq'] as number,
+      seq: event.seq,
+    });
+  }
+  return windows;
+}
+
+function clientCurrentGreenWindow(
+  windows: readonly ClientGreenWindow[] | null,
+  adoption: PlanAdoptionView,
+  obligationId: string,
+): { found: false } | { found: true; window: ClientGreenWindow } | null {
+  if (!windows) return null;
+  const policyRef = contractRefKeyOf(adoption.policyRef);
+  const planRef = contractRefKeyOf(adoption.planRef);
+  const window = windows.filter(candidate => candidate.obligationId === obligationId
+    && candidate.policyRef === policyRef && candidate.planRef === planRef)
+    .sort((left, right) => right.startingSeq - left.startingSeq || right.seq - left.seq)[0];
+  return window ? { found: true, window } : { found: false };
+}
+
+function clientGreenRunWindowRequests(events: readonly KanbanEvent[], chainId: string): Map<string, readonly string[]> | null {
+  const bindings = new Map<string, readonly string[]>();
+  for (const event of events) {
+    if (event.chainId !== chainId || event.kind !== 'runtime/quality-run-bound') continue;
+    if (!hasExactKeys(event.payload, ['runId', 'windowIds', 'identity'])
+      || !nonBlank(event.payload['runId']) || !Array.isArray(event.payload['windowIds'])
+      || event.payload['windowIds'].length === 0 || !event.payload['windowIds'].every(nonBlank)
+      || new Set(event.payload['windowIds']).size !== event.payload['windowIds'].length) return null;
+    const windowIds = [...event.payload['windowIds']];
+    const prior = bindings.get(event.payload['runId']);
+    if (prior && !sameValue(prior, windowIds)) return null;
+    if (!prior) bindings.set(event.payload['runId'], windowIds);
+  }
+  return bindings;
+}
+
 /** Projects only persisted v2 contract events; absent or ambiguous evidence remains unknown. */
 export function contractEvidenceOf(task: Task, chain: Chain, events: readonly KanbanEvent[]): ContractEvidenceView | null {
   if (chain.executionContractVersion !== 2) return null;
@@ -683,14 +765,36 @@ export function contractEvidenceOf(task: Task, chain: Chain, events: readonly Ka
   const budget = planGreenBudget(adoption);
   const attempts = adoption ? runHistoryOf(events, chain.id, adoption) : null;
   const failures = adoption && attempts ? greenFailureEntries(events, chain.id, adoption, attempts) : null;
-  const greenFailureCount = budget && attempts && failures
-    ? countTrueGreenFailures(failures, chain.id, budget.obligationId)
-    : null;
+  const greenWindows = budget ? clientGreenWindowsOf(events, chain.id) : null;
+  const activeGreenWindow = budget && adoption
+    ? clientCurrentGreenWindow(greenWindows, adoption, budget.obligationId) : null;
+  let greenFailureCount: number | null = null;
+  let greenFailureLimit: number | null = null;
+  if (budget && attempts && failures) {
+    if (activeGreenWindow?.found) {
+      const bindings = clientGreenRunWindowRequests(events, chain.id);
+      if (bindings) {
+        const boundRequests = new Set([...bindings.entries()]
+          .filter(([, windowIds]) => windowIds.includes(activeGreenWindow.window.id))
+          .map(([requestId]) => requestId));
+        const windowRunIds = new Set(attempts
+          .filter(attempt => boundRequests.has(attempt.requestId) && attempt.run !== null)
+          .map(attempt => attempt.run!.id));
+        greenFailureCount = countGreenWindowTrueFailures(
+          failures, chain.id, budget.obligationId, windowRunIds,
+        );
+        greenFailureLimit = activeGreenWindow.window.limit;
+      }
+    } else if (activeGreenWindow?.found === false) {
+      greenFailureCount = countTrueGreenFailures(failures, chain.id, budget.obligationId);
+      greenFailureLimit = budget.limit;
+    }
+  }
   const reviewEvents = events.filter(event => event.chainId === chain.id);
   return {
     runStatus: runStatusOf(task, events, attempts, failures),
     greenFailureCount,
-    greenFailureLimit: greenFailureCount === null ? null : budget!.limit,
+    greenFailureLimit,
     ptReviewRounds: reviewRoundsOf(reviewEvents, chain.id, 'pt'),
     dtReviewRounds: reviewRoundsOf(reviewEvents, chain.id, 'dt'),
     reviewRoundLimit: MAX_CONTRACT_REVIEW_REWORKS,

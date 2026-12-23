@@ -1,8 +1,9 @@
 import type { BoardState, Role, Task, TaskMode } from './types.js';
-import type { RepoBinding } from './execution-contract.js';
 import { reviewDeliveryTarget } from './current-review-evidence.js';
-import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
-import { countTrueGreenFailures } from './contract-budget.js';
+import {
+  canonicalDigest, type GreenFailureEntry, type RepoBinding, type ReviewTarget, type RunRecord,
+} from './execution-contract.js';
+import { countGreenWindowTrueFailures } from './contract-budget.js';
 import { approvedRepoBindings, matchesApprovedRepoBaseline } from './contract-policy.js';
 import { validateDeliveryReviewTargetShape, validatePlanReviewTargetShape } from './review-target.js';
 
@@ -1346,6 +1347,86 @@ export function activeRuntimeQualityContract(state: BoardState, chainId: string)
   };
 }
 
+/** One active-contract GREEN window for an obligation, choosing the newest finite grant. */
+export function currentRuntimeGreenQualityWindow(
+  state: BoardState,
+  chainId: string,
+  obligationId: string,
+): RuntimeQualityWindow | undefined {
+  const approved = activeRuntimeQualityContract(state, chainId);
+  if (!approved) return undefined;
+  return [...state.runtime.qualityWindows.values()]
+    .filter(window => window.chainId === chainId && window.scope.kind === 'green'
+      && window.scope.obligationId === obligationId
+      && window.policyRef === approved.policyRefKey && window.planRef === approved.planRefKey)
+    .sort((left, right) => right.startingSeq - left.startingSeq)[0];
+}
+
+/** True failures charged to one finite GREEN window, never to an earlier exhausted window. */
+export function countRuntimeGreenWindowFailures(
+  state: BoardState,
+  window: RuntimeQualityWindow,
+  entries: readonly GreenFailureEntry[] = [
+    ...(state.contracts?.failureLedger.values() ?? []),
+  ],
+): number {
+  if (window.scope.kind !== 'green') return 0;
+  const obligationId = window.scope.obligationId;
+  const windowRunRequests = new Set([...state.runtime.qualityRunBindings.values()]
+    .filter(binding => binding.windowIds.includes(window.id))
+    .map(binding => binding.runId));
+  const windowRunIds = new Set([...(state.contracts?.runs.values() ?? [])]
+    .filter(run => windowRunRequests.has(run.requestId))
+    .map(run => run.id));
+  return countGreenWindowTrueFailures(entries, window.chainId, obligationId, windowRunIds);
+}
+
+/** Bindings reserve capacity until their run has a durable assessment or debit. */
+export function countRuntimeGreenWindowReservations(
+  state: BoardState,
+  window: RuntimeQualityWindow,
+): number {
+  const contracts = state.contracts;
+  if (!contracts || window.scope.kind !== 'green') return 0;
+  const runsByRequest = new Map([...contracts.runs.values()].map(run => [run.requestId, run]));
+  const assessmentsByRun = new Map([...contracts.assessments.values()].map(assessment => [assessment.runId, assessment]));
+  const debited = new Set([...contracts.failureLedger.values()]
+    .filter(entry => entry.action === 'debit')
+    .map(entry => JSON.stringify([entry.runId, entry.obligationId])));
+  let count = 0;
+  for (const binding of state.runtime.qualityRunBindings.values()) {
+    if (!binding.windowIds.includes(window.id)) continue;
+    const request = contracts.pendingRuns.get(binding.runId)?.request.request;
+    const run = runsByRequest.get(binding.runId);
+    if ((request?.origin ?? run?.origin) !== 'd-gate') continue;
+    if (!run) {
+      count++;
+      continue;
+    }
+    const assessment = assessmentsByRun.get(run.id);
+    if (!assessment) {
+      count++;
+      continue;
+    }
+    if (assessment.failureObligationIds.includes(window.scope.obligationId)
+      && !debited.has(JSON.stringify([run.id, window.scope.obligationId]))) count++;
+  }
+  return count;
+}
+
+/** The finite window bound to an already-executed GREEN request, if any. */
+export function runtimeGreenWindowForRun(
+  state: BoardState,
+  run: RunRecord,
+  obligationId: string,
+): RuntimeQualityWindow | undefined {
+  const binding = state.runtime.qualityRunBindings.get(run.requestId);
+  if (!binding) return undefined;
+  return binding.windowIds.map(id => state.runtime.qualityWindows.get(id))
+    .find((window): window is RuntimeQualityWindow => !!window && window.chainId === run.chainId
+      && window.scope.kind === 'green' && window.scope.obligationId === obligationId);
+}
+
 /** The one contract-scoped window query for a review lineage. */
 export function currentRuntimeReworkQualityWindow(
   state: BoardState,
@@ -1382,6 +1463,191 @@ export function isVoidReviewTask(
     && (event.kind === 'review/passed' || event.kind === 'review/failed' || event.kind === 'review/gave-up'));
 }
 
+/** Exhausted automated GREEN obligations under the current active contract. */
+export function runtimeExhaustedGreenWindows(
+  state: BoardState,
+  chainId: string,
+): Array<{ obligationId: string; windowId: string }> {
+  const approved = activeRuntimeQualityContract(state, chainId);
+  if (!approved) return [];
+  const obligations = [...new Set(approved.plan.body.items
+    .filter(item => item.method === 'automated').flatMap(item => item.obligationIds))].sort();
+  const exhausted: Array<{ obligationId: string; windowId: string }> = [];
+  for (const obligationId of obligations) {
+    const window = currentRuntimeGreenQualityWindow(state, chainId, obligationId);
+    if (window && window.limit > 0 && countRuntimeGreenWindowFailures(state, window) >= window.limit) {
+      exhausted.push({ obligationId, windowId: window.id });
+    }
+  }
+  return exhausted;
+}
+
+export type RuntimeLimitGateState =
+  | { status: 'active'; scope: string[] }
+  | { status: 'superseded'; scope: [] }
+  | { status: 'invalid'; scope: [] };
+
+function limitSourceWindowIds(interruption: RuntimeInterruption): string[] | null | undefined {
+  const ids = interruption.evidenceRefs
+    .filter(ref => ref.startsWith('quality-window:'))
+    .map(ref => ref.slice('quality-window:'.length));
+  if (ids.length === 0) return undefined;
+  if (ids.some(id => !id.trim()) || new Set(ids).size !== ids.length) return null;
+  return ids;
+}
+
+function explicitLimitSourceWindows(
+  state: BoardState,
+  chainId: string,
+  interruption: RuntimeInterruption,
+): RuntimeQualityWindow[] | null | undefined {
+  const ids = limitSourceWindowIds(interruption);
+  if (ids === undefined || ids === null) return ids;
+  const windows = ids.map(id => state.runtime.qualityWindows.get(id));
+  if (windows.some(window => !window || window.chainId !== chainId)) return null;
+  const resolved = windows as RuntimeQualityWindow[];
+  if (!resolved.every(window => window.policyRef === resolved[0]!.policyRef
+    && window.planRef === resolved[0]!.planRef)) return null;
+  return resolved;
+}
+
+function activeExhaustedGreenScope(
+  state: BoardState,
+  chainId: string,
+  obligations: readonly string[],
+): string[] | null {
+  const scope: string[] = [];
+  for (const obligationId of obligations) {
+    const window = currentRuntimeGreenQualityWindow(state, chainId, obligationId);
+    if (!window) return null;
+    if (window.limit > 0 && countRuntimeGreenWindowFailures(state, window) >= window.limit) {
+      scope.push(obligationId);
+    }
+  }
+  return [...new Set(scope)].sort();
+}
+
+/** Classify a persisted limit gate against the current contract and its own source windows. */
+export function runtimeLimitGateState(
+  state: BoardState,
+  target: RuntimeTarget,
+  interruption: RuntimeInterruption | undefined,
+): RuntimeLimitGateState {
+  const invalid: RuntimeLimitGateState = { status: 'invalid', scope: [] };
+  if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) return invalid;
+  if (target.kind === 'orchestration' && !runtimeOrchestrationTargetIsCurrent(state, target)) return invalid;
+  const approved = activeRuntimeQualityContract(state, target.chainId);
+  if (!approved) return invalid;
+  const explicit = explicitLimitSourceWindows(state, target.chainId, interruption);
+  if (explicit === null) return invalid;
+
+  if (interruption.code === 'green-limit') {
+    if (target.kind !== 'task') return invalid;
+    const task = state.tasks.get(target.taskId);
+    if (!task || task.chainId !== target.chainId || task.assignee !== 'd' || task.mode !== 'execute') return invalid;
+    const activeObligations = new Set(approved.plan.body.items.filter(item => item.method === 'automated')
+      .flatMap(item => item.obligationIds));
+    if (explicit !== undefined) {
+      if (explicit.some(window => window.scope.kind !== 'green')) return invalid;
+      const superseded = explicit[0]!.policyRef !== approved.policyRefKey
+        || explicit[0]!.planRef !== approved.planRefKey;
+      if (superseded) {
+        const obligations = [...new Set(explicit.flatMap(window => window.scope.kind === 'green'
+          ? [window.scope.obligationId] : []))].filter(id => activeObligations.has(id));
+        const currentScope = activeExhaustedGreenScope(state, target.chainId, obligations);
+        return currentScope && currentScope.length
+          ? { status: 'active', scope: currentScope }
+          : { status: 'superseded', scope: [] };
+      }
+      const scope: string[] = [];
+      for (const window of explicit) {
+        if (window.scope.kind !== 'green') return invalid;
+        const obligationId = window.scope.obligationId;
+        const current = currentRuntimeGreenQualityWindow(state, target.chainId, obligationId);
+        if (!current || current.id !== window.id || window.limit <= 0
+          || countRuntimeGreenWindowFailures(state, window) < window.limit) continue;
+        scope.push(obligationId);
+      }
+      return scope.length
+        ? { status: 'active', scope: [...new Set(scope)].sort() }
+        : { status: 'superseded', scope: [] };
+    }
+
+    // Legacy V2 interruptions predating quality-window evidence still carry
+    // exact obligation refs (or were created by the old completeTask path).
+    // Never treat empty evidence as a grant: derive only from the active
+    // contract's persisted windows and their real failure counts.
+    const obligationRefs = interruption.evidenceRefs
+      .filter(ref => ref.startsWith('quality-obligation:'))
+      .map(ref => ref.slice('quality-obligation:'.length));
+    if (obligationRefs.length === 0
+      || obligationRefs.some(id => !id.trim())
+      || new Set(obligationRefs).size !== obligationRefs.length) return invalid;
+    const candidates = [...new Set(obligationRefs.filter(id => activeObligations.has(id)))].sort();
+    if (candidates.length === 0) return { status: 'superseded', scope: [] };
+    const currentScope = activeExhaustedGreenScope(state, target.chainId, candidates);
+    if (!currentScope) return invalid;
+    return currentScope.length
+      ? { status: 'active', scope: currentScope }
+      : { status: 'superseded', scope: [] };
+  }
+
+  if (interruption.code === 'rework-limit') {
+    const rootRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-root:'));
+    const roleRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-role:'));
+    const rootId = rootRef?.slice('rework-root:'.length).trim();
+    const role = roleRef?.slice('rework-role:'.length);
+    if (!rootId || (role !== 'pt' && role !== 'dt')) return invalid;
+    if (target.kind === 'task') {
+      const task = state.tasks.get(target.taskId);
+      if (!task || task.chainId !== target.chainId
+        || task.assignee !== role || task.mode !== (role === 'pt' ? 'review-plan' : 'review-impl')) return invalid;
+    } else if (target.phase !== role) return invalid;
+    const policy = state.runtime.adoptedChains.get(target.chainId);
+    const limit = policy?.maxReworksPerRole[role];
+    if (!policy || !Number.isSafeInteger(limit) || limit! <= 0) return invalid;
+    const scope = [`rework-role:${role}`, `rework-root:${rootId}`].sort();
+    const current = currentRuntimeReworkQualityWindow(state, target.chainId, role, rootId);
+
+    if (explicit !== undefined) {
+      if (explicit.length !== 1) return invalid;
+      const window = explicit[0]!;
+      if (window.scope.kind !== 'rework' || window.scope.role !== role
+        || window.scope.reviewRootId !== rootId) return invalid;
+      const superseded = window.policyRef !== approved.policyRefKey || window.planRef !== approved.planRefKey;
+      if (superseded) {
+        return current && current.limit === limit
+          && runtimeReworkWindowUsage(state, current.id, rootId) >= current.limit
+          ? { status: 'active', scope }
+          : { status: 'superseded', scope: [] };
+      }
+      if (!current || current.id !== window.id || current.limit !== limit) {
+        return { status: 'superseded', scope: [] };
+      }
+      return runtimeReworkWindowUsage(state, window.id, rootId) >= window.limit
+        ? { status: 'active', scope }
+        : { status: 'superseded', scope: [] };
+    }
+
+    // Legacy V2 interruptions predating quality-window evidence still carry
+    // the exact lineage and role. Derive continuation only from the active
+    // contract's persisted window: an exhausted current window grants the
+    // next finite window, a replaced window is historical, and a lineage with
+    // no persisted window cannot manufacture a budget grant.
+    if (current) {
+      return current.limit === limit
+        && runtimeReworkWindowUsage(state, current.id, rootId) >= current.limit
+        ? { status: 'active', scope }
+        : { status: 'superseded', scope: [] };
+    }
+    const historical = [...state.runtime.qualityWindows.values()].some(window =>
+      window.chainId === target.chainId && window.scope.kind === 'rework'
+      && window.scope.role === role && window.scope.reviewRootId === rootId);
+    return historical ? { status: 'superseded', scope: [] } : invalid;
+  }
+  return invalid;
+}
+
 /** Derive the exact finite-window scope an interruption may grant on continuation. */
 export function runtimeQualityScopeForInterruption(
   state: BoardState,
@@ -1389,44 +1655,8 @@ export function runtimeQualityScopeForInterruption(
   interruption: RuntimeInterruption | undefined,
 ): string[] {
   if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) return [];
-  const approved = activeRuntimeQualityContract(state, target.chainId);
-  if (!approved) return [];
-  if (target.kind === 'orchestration' && !runtimeOrchestrationTargetIsCurrent(state, target)) return [];
-  if (interruption.code === 'green-limit') {
-    if (target.kind !== 'task') return [];
-    const task = state.tasks.get(target.taskId);
-    if (!task || task.chainId !== target.chainId || task.assignee !== 'd' || task.mode !== 'execute') return [];
-    const obligations = new Set(approved.plan.body.items.filter(item => item.method === 'automated')
-      .flatMap(item => item.obligationIds));
-    const evidenceScope = new Set(interruption.evidenceRefs
-      .filter(ref => ref.startsWith('quality-obligation:'))
-      .map(ref => ref.slice('quality-obligation:'.length)));
-    const contracts = state.contracts!;
-    return [...evidenceScope].filter(obligationId => {
-      const limit = contracts.budgetLimits.get(`${target.chainId}:${obligationId}`);
-      return obligations.has(obligationId) && Number.isSafeInteger(limit) && limit! > 0
-        && countTrueGreenFailures([...contracts.failureLedger.values()], target.chainId, obligationId) >= limit!;
-    }).sort();
-  }
-  if (interruption.code === 'rework-limit') {
-    const rootRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-root:'));
-    const roleRef = interruption.evidenceRefs.find(ref => ref.startsWith('rework-role:'));
-    const rootId = rootRef?.slice('rework-root:'.length).trim();
-    const role = roleRef?.slice('rework-role:'.length);
-    if (!rootId || (role !== 'pt' && role !== 'dt')) return [];
-    if (target.kind === 'task') {
-      const task = state.tasks.get(target.taskId);
-      if (!task || task.chainId !== target.chainId
-        || task.assignee !== role || task.mode !== (role === 'pt' ? 'review-plan' : 'review-impl')) return [];
-    } else if (target.phase !== role) return [];
-    const policy = state.runtime.adoptedChains.get(target.chainId);
-    const limit = policy?.maxReworksPerRole[role];
-    if (!policy || !Number.isSafeInteger(limit) || limit! <= 0) return [];
-    const window = currentRuntimeReworkQualityWindow(state, target.chainId, role, rootId);
-    if (!window) return [];
-    const used = runtimeReworkWindowUsage(state, window.id, rootId);
-    if (used < window.limit) return [];
-    return [`rework-role:${role}`, `rework-root:${rootId}`].sort();
+  if (interruption.code === 'green-limit' || interruption.code === 'rework-limit') {
+    return runtimeLimitGateState(state, target, interruption).scope;
   }
   return [];
 }
@@ -1437,7 +1667,7 @@ export function runtimeContinuationWindowReady(
   interruption: RuntimeInterruption,
 ): boolean {
   if (interruption.code === 'green-limit' || interruption.code === 'rework-limit') {
-    return runtimeQualityScopeForInterruption(state, target, interruption).length > 0;
+    return runtimeLimitGateState(state, target, interruption).status !== 'invalid';
   }
   return true;
 }

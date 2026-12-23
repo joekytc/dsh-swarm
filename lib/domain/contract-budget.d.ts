@@ -22,6 +22,9 @@ export declare function pendingGreenRecords(contracts: ContractIndex, task: {
  * requires user approval is checked when the ledger event is admitted, not inferred here.
  */
 export declare function countTrueGreenFailures(entries: readonly GreenFailureEntry[], chainId: string, obligationId: string): number;
+/** Count true failures for one GREEN window by restricting the ledger to its bound runs.
+ *  Voids remain attached to their original debit's run, even when authored by a later correction. */
+export declare function countGreenWindowTrueFailures(entries: readonly GreenFailureEntry[], chainId: string, obligationId: string, windowRunIds: ReadonlySet<string>): number;
 /**
  * Decide whether another true GREEN failure is within budget. Counts are non-negative safe
  * integers and the configured limit is a positive safe integer; invalid inputs throw RangeError.

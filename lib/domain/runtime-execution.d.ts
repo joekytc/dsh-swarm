@@ -1,6 +1,5 @@
 import type { BoardState, Role, Task, TaskMode } from './types.js';
-import type { RepoBinding } from './execution-contract.js';
-import { type ReviewTarget } from './execution-contract.js';
+import { type GreenFailureEntry, type RepoBinding, type ReviewTarget, type RunRecord } from './execution-contract.js';
 export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/policy-upgraded", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
 export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
 export type RuntimeTaskStatus = 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'archived';
@@ -556,6 +555,14 @@ export declare function activeRuntimeQualityContract(state: BoardState, chainId:
     planRefKey: string;
     plan: NonNullable<ReturnType<NonNullable<BoardState['contracts']>['plans']['get']>>;
 } | null;
+/** One active-contract GREEN window for an obligation, choosing the newest finite grant. */
+export declare function currentRuntimeGreenQualityWindow(state: BoardState, chainId: string, obligationId: string): RuntimeQualityWindow | undefined;
+/** True failures charged to one finite GREEN window, never to an earlier exhausted window. */
+export declare function countRuntimeGreenWindowFailures(state: BoardState, window: RuntimeQualityWindow, entries?: readonly GreenFailureEntry[]): number;
+/** Bindings reserve capacity until their run has a durable assessment or debit. */
+export declare function countRuntimeGreenWindowReservations(state: BoardState, window: RuntimeQualityWindow): number;
+/** The finite window bound to an already-executed GREEN request, if any. */
+export declare function runtimeGreenWindowForRun(state: BoardState, run: RunRecord, obligationId: string): RuntimeQualityWindow | undefined;
 /** The one contract-scoped window query for a review lineage. */
 export declare function currentRuntimeReworkQualityWindow(state: BoardState, chainId: string, role: 'pt' | 'dt', reviewRootId: string): RuntimeQualityWindow | undefined;
 export declare function runtimeReworkWindowUsage(state: BoardState, windowId: string, reviewRootId?: string): number;
@@ -563,6 +570,23 @@ export declare function isVoidReviewTask(task: Pick<Task, 'id' | 'mode' | 'statu
     taskId: string | null;
     kind: string;
 }>): boolean;
+/** Exhausted automated GREEN obligations under the current active contract. */
+export declare function runtimeExhaustedGreenWindows(state: BoardState, chainId: string): Array<{
+    obligationId: string;
+    windowId: string;
+}>;
+export type RuntimeLimitGateState = {
+    status: 'active';
+    scope: string[];
+} | {
+    status: 'superseded';
+    scope: [];
+} | {
+    status: 'invalid';
+    scope: [];
+};
+/** Classify a persisted limit gate against the current contract and its own source windows. */
+export declare function runtimeLimitGateState(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption | undefined): RuntimeLimitGateState;
 /** Derive the exact finite-window scope an interruption may grant on continuation. */
 export declare function runtimeQualityScopeForInterruption(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption | undefined): string[];
 export declare function runtimeContinuationWindowReady(state: BoardState, target: RuntimeTarget, interruption: RuntimeInterruption): boolean;

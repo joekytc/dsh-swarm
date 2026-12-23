@@ -94,6 +94,26 @@ export function countTrueGreenFailures(
   return activeRunIds.size;
 }
 
+/** Count true failures for one GREEN window by restricting the ledger to its bound runs.
+ *  Voids remain attached to their original debit's run, even when authored by a later correction. */
+export function countGreenWindowTrueFailures(
+  entries: readonly GreenFailureEntry[],
+  chainId: string,
+  obligationId: string,
+  windowRunIds: ReadonlySet<string>,
+): number {
+  const debits = new Map(entries
+    .filter(entry => entry.action === 'debit' && hasValue(entry.id))
+    .map(entry => [entry.id, entry]));
+  const scoped = entries.filter(entry => {
+    if (entry.chainId !== chainId || entry.obligationId !== obligationId) return false;
+    if (entry.action === 'debit') return windowRunIds.has(entry.runId);
+    const debit = debits.get(entry.debitId ?? '');
+    return !!debit && windowRunIds.has(debit.runId);
+  });
+  return countTrueGreenFailures(scoped, chainId, obligationId);
+}
+
 /**
  * Decide whether another true GREEN failure is within budget. Counts are non-negative safe
  * integers and the configured limit is a positive safe integer; invalid inputs throw RangeError.

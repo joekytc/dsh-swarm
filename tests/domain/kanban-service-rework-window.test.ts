@@ -15,7 +15,7 @@ import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
-import { runtimeTargetKey, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { runtimeLimitGateState, runtimeQualityScopeForInterruption, runtimeTargetKey, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 
 const capabilitySnapshot: CapabilitySnapshot = {
   openspec: { layout: true, validator: 'local', state: 'available' },
@@ -735,6 +735,122 @@ describe('V2 rework window and lineage budget', () => {
     expect(interruptions).toHaveLength(1);
     expect(state.runtime.currentByTarget.get(runtimeTargetKey(phaseTarget))?.interruptionId).toBe(interruptions[0]!.id);
     expect(state.events.filter(event => event.kind === 'runtime/attempt-ended')).toHaveLength(1);
+  });
+
+  it('refuses a rework-limit interruption before the lineage window is exhausted', async () => {
+    const fixture = await adoptedReviewFixture();
+    const { service, chainId, dTask, f } = fixture;
+    const artifacts = new MemoryExecutionArtifacts();
+    service.setContractArtifactStore(artifacts);
+    const review = await createDownstreamFixtureTask(service, {
+      chainId, title: 'PT initial review', assignee: 'pt', mode: 'review-plan', parents: [dTask.id],
+    }, 'v');
+    await persistFailedReview(
+      service, artifacts, chainId, dTask.id, review.id, 'analysis-first',
+      f.policy.ref, f.plan.ref, 'delivery', dTask.id,
+    );
+    const cycle = await service.createReworkCycle({
+      sourceTaskId: dTask.id, reviewTaskId: review.id, reason: 'review failed', issues,
+      followup: { title: 'PT re-review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+    }, 'system');
+    expect(cycle).not.toBeNull();
+    const phaseTarget = { kind: 'orchestration' as const, chainId, phase: 'pt' as const };
+    const round = await service.openRuntimeRound(phaseTarget);
+    const identity = await service.reserveRuntimeAttempt(phaseTarget, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const before = service.snapshotSync().events.length;
+    await expect(service.interruptReworkLimit({
+      chainId, role: 'pt', reviewRootId: dTask.id, detail: 'window is still open',
+    })).rejects.toThrow(/rework window is not exhausted/);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('classifies legacy rework-limit evidence from the active window only', async () => {
+    const { service, chainId, review, phaseTarget } = await seedExhaustedTerminalPtReview();
+    const configProvider = {
+      getEffective: () => ({ dispatcher: { maxReworksPerRole: { pt: 3, dt: 3 } } }),
+    } as never;
+    await handleReviewCompletion({
+      kanban: service, configProvider,
+    }, chainId, { phase: 'pt' } as unknown as ChainOrchestration,
+    service.snapshotSync().tasks.get(review.id)!, service.snapshotSync());
+    const state = service.snapshotSync();
+    const interruption = [...state.runtime.interruptions.values()].find(value => value.code === 'rework-limit')!;
+    const legacy = {
+      ...interruption,
+      evidenceRefs: interruption.evidenceRefs.filter(ref => !ref.startsWith('quality-window:')),
+    };
+    expect(runtimeLimitGateState(state, phaseTarget, legacy)).toEqual({
+      status: 'active', scope: ['rework-role:pt', 'rework-root:p-task'],
+    });
+    const windowId = interruption.evidenceRefs
+      .find(ref => ref.startsWith('quality-window:'))!.slice('quality-window:'.length);
+    const bindings = new Map(state.runtime.reworkBindings);
+    for (const [id, binding] of bindings) {
+      if (binding.windowId === windowId) { bindings.delete(id); break; }
+    }
+    expect(runtimeLimitGateState({ ...state, runtime: { ...state.runtime, reworkBindings: bindings } }, phaseTarget, legacy))
+      .toEqual({ status: 'superseded', scope: [] });
+    const noWindowsState = {
+      ...state,
+      runtime: { ...state.runtime, qualityWindows: new Map(state.runtime.qualityWindows) },
+    };
+    noWindowsState.runtime.qualityWindows.clear();
+    expect(runtimeLimitGateState(noWindowsState, phaseTarget, legacy))
+      .toEqual({ status: 'invalid', scope: [] });
+  });
+
+  it('keeps an old rework-limit interruption continuable into a fresh window after amendment', async () => {
+    const seeded = await seedExhaustedTerminalPtReview();
+    const { service, chainId, review, phaseTarget } = seeded;
+    const configProvider = {
+      getEffective: () => ({ dispatcher: { maxReworksPerRole: { pt: 3, dt: 3 } } }),
+    } as never;
+    const originalTarget = service.snapshotSync().runtime.currentByTarget.get(runtimeTargetKey(phaseTarget))!;
+    const outcome = await handleReviewCompletion({
+      kanban: service, configProvider,
+    }, chainId, { phase: 'pt' } as unknown as ChainOrchestration,
+    service.snapshotSync().tasks.get(review.id)!, service.snapshotSync());
+    expect(outcome).toBe('gave-up');
+    expect(service.snapshotSync().runtime.currentByTarget.get(runtimeTargetKey(phaseTarget))?.roundId)
+      .toBe(originalTarget.roundId);
+    const before = service.snapshotSync();
+    const interruption = [...before.runtime.interruptions.values()]
+      .find(value => value.code === 'rework-limit')!;
+    expect(buildRuntimeView(before, before.tasks.get(review.id)!).actions)
+      .toContainEqual(expect.objectContaining({ kind: 'continue', interruptionId: interruption.id }));
+    const revised = await reviseContractPolicyAndPlan(seeded);
+    const carried = buildRuntimeView(service.snapshotSync(), service.snapshotSync().tasks.get(review.id)!).actions
+      .find(action => action.kind === 'continue');
+    expect(carried).toMatchObject({ kind: 'continue', interruptionId: interruption.id });
+    expect(runtimeQualityScopeForInterruption(service.snapshotSync(), phaseTarget, interruption)).toEqual([]);
+    const continued = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'superseded-rework-continue', target: phaseTarget, expectedInterruptionId: interruption.id,
+    }, quiescenceHostStub());
+    expect(continued).toMatchObject({ ok: true, delivery: 'dispatch' });
+    expect(service.snapshotSync().runtime.currentByTarget.get(runtimeTargetKey(phaseTarget))?.interruptionId)
+      .toBeNull();
+    const resumed = await handleReviewCompletion({
+      kanban: service, configProvider,
+    }, chainId, { phase: 'pt' } as unknown as ChainOrchestration,
+    service.snapshotSync().tasks.get(review.id)!, service.snapshotSync());
+    expect(resumed).toBe('rework');
+    const state = service.snapshotSync();
+    const revisedPolicyKey = `${revised.policy.ref.id}@${revised.policy.ref.revision}:${revised.policy.ref.digest}`;
+    const revisedPlanKey = `${revised.plan.ref.id}@${revised.plan.ref.revision}:${revised.plan.ref.digest}`;
+    const freshWindow = [...state.runtime.qualityWindows.values()]
+      .find(window => window.scope.kind === 'rework'
+        && window.scope.role === 'pt' && window.scope.reviewRootId === 'p-task'
+        && window.policyRef === revisedPolicyKey && window.planRef === revisedPlanKey);
+    expect(freshWindow).toMatchObject({
+      scope: { kind: 'rework', role: 'pt', reviewRootId: 'p-task' },
+      policyRef: revisedPolicyKey, planRef: revisedPlanKey, limit: 3,
+    });
+    const nextRework = [...state.tasks.values()].find(task => task.reworkReviewTaskId === review.id);
+    expect(nextRework).toBeDefined();
+    expect(state.runtime.reworkBindings.get(nextRework!.id)?.windowId).toBe(freshWindow!.id);
   });
 
   it('applies a granted rework window through handleReviewCompletion instead of the historical attempt count', async () => {

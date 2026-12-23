@@ -1,10 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
+import { chainFilterStateOf, contractEvidenceOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
 import {
   chainAttentionKind, chainProgressLabel, recoveryAttentionOfReason, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
 } from '../../client/workflow-model.js';
 import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { codeState } from '../helpers/contract-execution-fixture.js';
+import type { KanbanEvent } from '../../src/domain/types.js';
 
 describe('workflow model', () => {
   it('projects closeout progress and clears failures only after their recorded recovery', () => {
@@ -641,6 +644,104 @@ describe('workflow model', () => {
     expect(side.related).toBe(false);
     expect(side.decision?.category).toBe('budget');
     expect(side.waiting?.waitingFor).toBe('等待你的决定');
+  });
+
+  it('counts GREEN failures only in the active finite window and ignores superseded window history', async () => {
+    const f = contractFixture();
+    try {
+      const refKey = (ref: { id: string; revision: number; digest: string }) =>
+        `${ref.id}@${ref.revision}:${ref.digest}`;
+      const policyKey = refKey(f.policy.ref);
+      const planKey = refKey(f.plan.ref);
+      const initialWindowId = 'window-initial';
+      const extensionWindowId = 'window-extension';
+      const code = codeState(f.policy.body.repo, f.tempDir, 'same-input', 'complete', f.policy.body.repo.targetBranch);
+      const requestId = 'request-green-window';
+      const resolved = {
+        request: {
+          requestId, chainId: f.chainId, taskId: f.run.taskId, itemId: f.item.id, origin: 'd-gate' as const,
+          expectedPolicyRef: f.policy.ref, expectedPlanRef: f.plan.ref, selectedFiles: ['tests/a.test.ts'],
+        },
+        argv: f.run.argv,
+        cwd: f.run.cwd,
+        command: 'npm test',
+        sourceArtifacts: [],
+        selectedFiles: ['tests/a.test.ts'],
+        environmentRef: f.run.stdout,
+      };
+      const run = {
+        ...f.run,
+        id: 'run-green-window', requestId, chainId: f.chainId, taskId: f.run.taskId,
+        before: code, after: code, startedAt: 10, endedAt: 11,
+        process: { ...f.run.process, exitCode: 1 },
+      };
+      const assessment = {
+        id: 'assessment-green-window', runId: run.id, category: 'true-test-failure' as const,
+        producer: 'system-adapter' as const, failureObligationIds: [f.item.obligationIds[0]!],
+        authorTaskId: null, authorSessionId: run.sessionId, caseCount: 1,
+        observedFiles: ['tests/a.test.ts'],
+        evidenceRefs: [{ id: 'evidence-green-window', artifact: run.stdout }],
+        explanation: 'The adapter observed a real test failure in the initial window.',
+      };
+      let nextSeq = 1;
+      const event = (
+        kind: KanbanEvent['kind'],
+        payload: Record<string, unknown>,
+        taskId: string | null = null,
+      ): KanbanEvent => ({
+        seq: nextSeq++, chainId: f.chainId, taskId, kind, payload, author: 'system', at: nextSeq,
+      });
+      const planAdopted = event('contract/plan-adopted', {
+        chainId: f.chainId, planRef: f.plan.ref, expectedPolicyRef: f.policy.ref, expectedPlanRef: null,
+        basisRefs: ['pt-pass'], budgetSnapshot: { [f.item.obligationIds[0]!]: 1 },
+        obligationBindings: [{ itemId: f.item.id, obligationIds: f.item.obligationIds, basisRefs: ['approved'] }],
+      });
+      const initialWindow = event('runtime/quality-extension-granted', {
+        window: {
+          id: initialWindowId, chainId: f.chainId,
+          scope: { kind: 'green', obligationId: f.item.obligationIds[0]! },
+          grantRef: 'initial', policyRef: policyKey, planRef: planKey, limit: 1,
+          startingSeq: 2, createdByControlId: 'initial',
+        },
+        controlRef: 'initial', expectedContractRefs: [policyKey, planKey],
+      });
+      const runRequested = event('contract/run-requested', {
+        chainId: f.chainId, request: resolved, before: code, requestedAt: 1, effectiveTimeoutMs: 1000,
+      }, f.run.taskId);
+      const runBound = event('runtime/quality-run-bound', {
+        runId: requestId, windowIds: [initialWindowId], identity: {},
+      }, f.run.taskId);
+      const runCheckpoint = event('contract/run-checkpoint', {
+        chainId: f.chainId,
+        pending: { request: resolved, before: code, requestedAt: 1, effectiveTimeoutMs: 1000, state: 'running' },
+      }, f.run.taskId);
+      const runRecorded = event('contract/run-recorded', { chainId: f.chainId, run }, f.run.taskId);
+      const runAssessed = event('contract/run-assessed', { chainId: f.chainId, assessment }, null);
+      const failure = {
+        id: 'failure-green-window', chainId: f.chainId, obligationId: f.item.obligationIds[0]!,
+        runId: run.id, action: 'debit' as const, debitId: null, assessmentId: assessment.id,
+        basisRefs: [assessment.evidenceRefs[0]!.id], correctionApprovalId: null,
+      };
+      const failureRecorded = event('contract/failure-ledger-recorded', { chainId: f.chainId, entry: failure }, f.run.taskId);
+      const extension = event('runtime/quality-extension-granted', {
+        window: {
+          id: extensionWindowId, chainId: f.chainId,
+          scope: { kind: 'green', obligationId: f.item.obligationIds[0]! },
+          grantRef: 'extension', policyRef: policyKey, planRef: planKey, limit: 1,
+          startingSeq: 100, createdByControlId: 'extension',
+        },
+        controlRef: 'extension', expectedContractRefs: [policyKey, planKey],
+      });
+      const baseEvents = [planAdopted, initialWindow, runRequested, runBound, runCheckpoint, runRecorded, runAssessed, failureRecorded];
+      const task = { ...workflowFixture().tasks.get('t_d')!, id: f.run.taskId, chainId: f.chainId, assignee: 'd' as const, mode: 'execute' as const };
+      const chain = { ...workflowFixture().chains.get('ch_running')!, id: f.chainId, executionContractVersion: 2 as const };
+      expect(contractEvidenceOf(task, chain, baseEvents)).toMatchObject({
+        runStatus: 'failure', greenFailureCount: 1, greenFailureLimit: 1,
+      });
+      expect(contractEvidenceOf(task, chain, [...baseEvents, extension])).toMatchObject({
+        runStatus: 'failure', greenFailureCount: 0, greenFailureLimit: 1,
+      });
+    } finally { await f.dispose(); }
   });
 
   it('projects spec approval, human acceptance and audit confirmation as decisions with waiting and next step', () => {
