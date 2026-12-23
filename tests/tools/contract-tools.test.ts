@@ -329,6 +329,42 @@ describe('contract tools', () => {
     }
   });
 
+  it('returns the current delivery runs to a DT contract read instead of an empty list', async () => {
+    const f = await reviewCompletionFixture();
+    try {
+      const inspect = readContractTool(buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'dt', boundTaskId: f.dt.id }),
+      }));
+      const contract = await callTool(inspect, {}, makeAgent(f.dt.id)) as Record<string, unknown>;
+      expect(contract).toMatchObject({ ok: true, chainId: f.chainId });
+      expect((contract['runs'] as Array<{ id: string }>).map(run => run.id)).toContain('run-review-1');
+      expect((contract['reviewRuns'] as Array<{ id: string }>).map(run => run.id)).toContain('run-review-1');
+      expect(contract['nextAction']).toMatch(/kanban_dt_recheck/);
+      expect(contract['nextAction']).toMatch(/plugin-private paths/i);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('tells a DT with no current evidence to recheck or report, not to read plugin-private paths', async () => {
+    const f = await reviewCompletionFixture();
+    try {
+      await f.appendRun({ id: 'stale-run', assessment: 'stale' });
+      const inspect = readContractTool(buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'dt', boundTaskId: f.dt.id }),
+      }));
+      const contract = await callTool(inspect, {}, makeAgent(f.dt.id)) as Record<string, unknown>;
+      expect(contract).toMatchObject({ ok: true, chainId: f.chainId });
+      expect(contract['runs']).toEqual([]);
+      expect(contract['nextAction']).toMatch(/kanban_dt_recheck/);
+      expect(contract['nextAction']).toMatch(/plugin-private paths/i);
+    } finally {
+      await f.dispose();
+    }
+  });
+
   it('resolves the reviewed delivery output only for the current DT parent run', async () => {
     const f = await reviewCompletionFixture();
     try {
