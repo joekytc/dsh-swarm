@@ -1239,6 +1239,14 @@ const AUTO_RECOVERY_CODES: ReadonlySet<RuntimeStopCode> = new Set([
 const AUTO_RECOVERY_CATEGORIES: ReadonlySet<RuntimeFailureCategory> = new Set([
   'environment-unavailable', 'runtime-assembly', 'session-protocol',
 ]);
+/**
+ * Persistent configuration / workspace / session-binding failures cannot
+ * become recoverable merely by opening another round. Re-dispatching them
+ * would consume the finite recovery budget while the named condition is
+ * unchanged. Keep them visible as interruptions for an explicit fix and
+ * continuation instead of silently retrying them.
+ */
+const PERSISTENT_PREFLIGHT_FAILURE = /^(?:workspace-unknown|target-repo-(?:path-unresolved|chain-unavailable|spec-card-not-approved|attachment-(?:missing|ambiguous|path-invalid|order-mismatch)|policy-repository-missing|marker-(?:missing|ambiguous|path-invalid|mismatch|count-mismatch)|outside-workspace)|repo-outside-workspace|session-identity-unknown(?!: persistence stat failed)|session-persistence-unavailable|session-admission-unsupported|delivery-anchor-(?:storage-unavailable|admission-unsupported))\b/;
 
 export interface RuntimeAutoRecovery {
   target: RuntimeTargetTask;
@@ -1683,7 +1691,9 @@ export function runtimeTerminalReviewGate(
 ): { target: RuntimeTargetOrchestration; stop: RuntimeInterruption } | null {
   if (task.status !== 'done') return null;
   const chain = state.chains.get(task.chainId);
-  if (!chain || chain.status !== 'executing') return null;
+  // A chain-level block must not erase the phase gate that protects this
+  // immutable review card from being archived before the gate is resolved.
+  if (!chain || (chain.status !== 'executing' && chain.status !== 'blocked')) return null;
   const phase = task.assignee === 'pt' && task.mode === 'review-plan' ? 'pt'
     : task.assignee === 'dt' && task.mode === 'review-impl' ? 'dt'
       : null;
@@ -1800,6 +1810,7 @@ export function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: numbe
     || !AUTO_RECOVERY_CODES.has(interruption.code)
     || !AUTO_RECOVERY_CATEGORIES.has(interruption.category)
     || (interruption.code === 'unknown' && interruption.category === 'session-protocol')
+    || PERSISTENT_PREFLIGHT_FAILURE.test(interruption.detail)
     || /(?:permission[-_ ]?denied|unauthori[sz]ed|approval|authorization|未授权|授权|审批|豁免|预算|budget)/i.test(interruption.detail)
     || /(?:runtime-green-run-slots-reserved|green-request-unresolved)/.test(interruption.detail)) return null;
   const autoCount = [...state.runtime.continueReceipts.values()].filter(receipt =>

@@ -396,6 +396,40 @@ describe('TaskDrawer', () => {
     expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('在任务卡批准追加有限验证预算');
   });
 
+  it('does not promise a new window when the server action only clears a superseded gate', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    const action = {
+      kind: 'continue' as const, target, interruptionId: 'int-superseded',
+      noteOptional: true, grantsWindow: false,
+    };
+    renderDetail({
+      task: { ...task, status: 'interrupted', assignee: 'd', mode: 'execute' },
+      events: [...events, { seq: 10, chainId: chain.id, taskId: task.id, kind: 'runtime/interrupted',
+        payload: { id: 'int-superseded', code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'old GREEN window was superseded by the active contract',
+          evidenceRefs: ['quality-obligation:obligation-a'] }, author: 'system', at: 10 }],
+      runtime: {
+        v2: true, chainId: chain.id, taskId: task.id, lifecycle: 'interrupted', activity: '中断',
+        delivery: null, identity: null, waitingFor: null,
+        stop: {
+          code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'old GREEN window was superseded by the active contract',
+          evidenceRefs: ['quality-obligation:obligation-a'],
+        },
+        actions: [action],
+      },
+      continueAction: action,
+      onAction,
+    });
+    expect(screen.queryByRole('button', { name: '批准追加验证预算' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '清理旧门禁并继续' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'continue', taskId: task.id, expectedInterruptionId: 'int-superseded',
+    }));
+    expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('不会追加新窗口');
+  });
+
   it('offers a finite rework-window decision on a completed review card without reopening it', async () => {
     const onAction = vi.fn().mockResolvedValue({ ok: true });
     const reviewTask: Task = { ...task, assignee: 'dt', mode: 'review-impl', status: 'done' };

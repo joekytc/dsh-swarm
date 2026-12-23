@@ -24,6 +24,7 @@ import { planningBySession, registerMainSessionTools } from '../../src/tools/mai
 import { buildPlanningTools } from '../../src/tools/planning-tools.js';
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
+import { acceptingV2UserQuestions, approvePlanningChecklist } from '../helpers/planning-approval-fixture.js';
 
 const CAPABILITIES = {
   openspec: { layout: true, validator: 'local' as const, state: 'available' as const },
@@ -314,6 +315,37 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       expect(new KanbanService(new FileEventStore(dataDir)).snapshotSync().events).toHaveLength(0);
     } finally {
       planningBySession.delete('session_main');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects the same confirmation conflict through the direct /openspec route', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planning-identity-direct-conflict-'));
+    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
+    try {
+      const ref = `projects/${buildRepoSlug(workspace)}/checklists/direct-conflict.md`;
+      const raw = checklist(workspace, {
+        requirementName: '优化登录',
+        targetBranch: 'release/conflict',
+        typedConfirmations: [
+          { requirementName: '优化登录', decision: 'confirmed' },
+          { requirementName: '优化登录', decision: 'rejected' },
+        ],
+      });
+      const { checklist: conflict, artifactStore } = await approvePlanningChecklist(raw, {
+        sessionId: 'session_main', repoDir: workspace,
+      });
+      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
+      const result = await handleOpenspecRoute('/openspec: 优化登录 确认', service,
+        DEFAULT_PREFIX_ROUTES, { workspaceDir: workspace, checklist: conflict, checklistRef: ref }, 'session_main', {
+          contractArtifactStore: artifactStore,
+          v2Admission: { mode: 'acceptance' },
+          userQuestions: acceptingV2UserQuestions,
+          execution: { agent: { session: { id: 'live-session_main' } } },
+        });
+      expect(result).toMatchObject({ approved: false, reason: 'checklist-confirmation-conflict' });
+      expect(new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync().events).toHaveLength(0);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

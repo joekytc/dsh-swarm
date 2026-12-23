@@ -62,7 +62,7 @@ export function TaskDrawer(props: {
   actionError?: { taskId: string; message: string } | null;
   readOnly?: boolean;
   dispositions?: readonly string[];
-  continueAction?: { target: RuntimeTarget; interruptionId: string } | null;
+  continueAction?: { target: RuntimeTarget; interruptionId: string; grantsWindow?: boolean } | null;
   rotateSessionAction?: { target: RuntimeTarget; interruptionId: string; sessionId: string; requestId?: string } | null;
   runtime?: RuntimeView | null;
   chainProgress?: string | null;
@@ -114,8 +114,9 @@ export function TaskDrawer(props: {
   const [continueBusy, setContinueBusy] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
   const continueLabel = continueBusy ? '正在恢复…'
-    : runtime?.v2 && decision?.category === 'budget' ? '批准追加验证预算'
-      : runtime?.v2 && decision?.category === 'rework-limit' ? '批准新增返工窗口'
+    : runtime?.v2 && decision?.category === 'budget' && props.continueAction?.grantsWindow !== false ? '批准追加验证预算'
+      : runtime?.v2 && decision?.category === 'rework-limit' && props.continueAction?.grantsWindow !== false ? '批准新增返工窗口'
+        : runtime?.v2 && decision?.category === 'superseded-gate' ? '清理旧门禁并继续'
         : runtime?.v2 && humanDecision ? '确认后继续恢复'
           : systemManaged ? '继续恢复' : '继续';
   const [continuedInterruption, setContinuedInterruption] = useState<string | null>(null);

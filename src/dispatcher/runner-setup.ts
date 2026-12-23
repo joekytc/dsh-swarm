@@ -189,6 +189,10 @@ export function createTaskSetup(
       let blockedChat: { turn: number; taskId: string; attemptKey: string } | undefined;
       const runtimeCallIds = new Set<string>();
       const runtimeCallOutcomes = new Map<string, { signatureDigest: string; result: Promise<ToolExecutionResult> }>();
+      // Live blocked-dialogue anti-flood bound. It intentionally does not
+      // persist an attempt or claim the same semantics as an active attempt's
+      // durable runtime tool budget; /resume still opens a fresh attempt.
+      const dialogueToolCounts = new Map<string, number>();
       const resolveRuntimeIdentity = (candidate?: object): RuntimeIdentity => {
         const owner = candidate ?? setupAgent;
         const identity = runtimeIdentityForAgent(owner);
@@ -312,6 +316,16 @@ export function createTaskSetup(
             throw new Error(chatting || blockedDialogue
               ? '任务已中断或阻塞，当前仅可查询和对话。请在本会话输入 /resume 恢复执行。'
               : '任务已完成，当前角色会话不能修改任务或执行写操作。');
+          }
+          if (blockedDialogue && (isRoleDialogueTool(execution.name) || execution.name === 'kanban_comment')) {
+            const round = completedState.runtime.rounds.get(identity.roundId);
+            const limit = round?.policySnapshot.maxCallsPerToolPerRound ?? 0;
+            const countKey = `${identity.roundId}:${blockedChat!.turn}:${execution.name}`;
+            const used = dialogueToolCounts.get(countKey) ?? 0;
+            if (limit <= 0 || used >= limit) {
+              throw new Error(`[runtime:tool-limit] runtime per-round tool budget exhausted: ${execution.name}`);
+            }
+            dialogueToolCounts.set(countKey, used + 1);
           }
           const denial = buildCompletedRoleSessionGuard(deps.kanban)({ name: execution.name, arguments: execution.arguments, agent: executionAgent });
           if (denial) throw new Error(denial);

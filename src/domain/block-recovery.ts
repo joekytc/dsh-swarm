@@ -53,9 +53,10 @@ export function classifyRecoveryFact(
 ): BlockRecoveryKind {
   if (author !== 'system') return 'runtime-author-disposition-release';
   if (code === 'revision-approval-required' || code === 'tdd-plan-review-required'
-    || code === 'method-revision-required' || code === 'protocol-violation-exhausted') {
+    || code === 'protocol-violation-exhausted') {
     return 'runtime-author-disposition-release';
   }
+  if (code === 'method-revision-required') return 'runtime-review-conclusion-void';
   if (code === 'green-failure-budget-exhausted' || BUDGET_REASON.test(reason) || GATE_BOUNCED_REASON.test(reason)) {
     return 'runtime-budget-window-release';
   }

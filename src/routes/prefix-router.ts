@@ -316,6 +316,8 @@ export async function handleOpenspecRoute(
       : resolveChecklistDeliveryBranch(planning.checklist);
     const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
     if (assemblyFailure) return assemblyFailure;
+    const conflictFailure = rejectChecklistConfirmationConflict(planning, parsed.rest);
+    if (conflictFailure) return conflictFailure;
     const checklistFailure = rejectInvalidChecklist(planning, parsed.rest);
     if (checklistFailure) return checklistFailure;
     const identityRecord = checklistIdentityAttachment(planning);

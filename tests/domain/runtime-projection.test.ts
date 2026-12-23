@@ -663,6 +663,34 @@ describe('runtime projection', () => {
       }, 'task_v2'),
     ]);
     expect(runtimeAutoRecoveryDue(occupied, occupied.tasks.get('task_v2')!, 5009)).toBeNull();
+    for (const detail of [
+      'workspace-unknown: chain has no workspaceDir',
+      'target-repo-path-unresolved: symlink cannot be resolved',
+      'target-repo-chain-unavailable: chain has no approved repository',
+      'session-identity-unknown: stored header conflicts with task',
+      'session-admission-unsupported: storage filesystem cannot guarantee exclusive creation',
+    ]) {
+      const persistent = project([
+        ...history.slice(0, -1),
+        event(9, 'ch_v2', 'runtime/interrupted', {
+          id: 'stop-persistent', identity: firstIdentity, target: taskTarget, code: 'runtime-unavailable',
+          category: 'runtime-assembly', source: 'host', confidence: 'verified',
+          detail, evidenceRefs: [],
+        }, 'task_v2'),
+      ]);
+      expect(runtimeAutoRecoveryDue(persistent, persistent.tasks.get('task_v2')!, 5009), detail).toBeNull();
+    }
+    const transientRead = project([
+      ...history.slice(0, -1),
+      event(9, 'ch_v2', 'runtime/interrupted', {
+        id: 'stop-transient-read', identity: firstIdentity, target: taskTarget, code: 'runtime-unavailable',
+        category: 'runtime-assembly', source: 'host', confidence: 'verified',
+        detail: 'session-admission-failed: cannot create the cross-instance session admission placeholder',
+        evidenceRefs: [],
+      }, 'task_v2'),
+    ]);
+    expect(runtimeAutoRecoveryDue(transientRead, transientRead.tasks.get('task_v2')!, 5009))
+      .toMatchObject({ interruptionId: 'stop-transient-read' });
   });
 
   it('interrupts a cancelled scheduled retry and cannot leave the task ready to be revived', () => {

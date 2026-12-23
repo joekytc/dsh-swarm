@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, contractEvidenceOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
 import {
-  chainAttentionKind, chainProgressLabel, recoveryAttentionOfReason, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
+  chainAttentionKind, chainDecisionOf, chainProgressLabel, recoveryAttentionOfReason, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
 } from '../../client/workflow-model.js';
 import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
@@ -613,6 +613,43 @@ describe('workflow model', () => {
     const rework = taskDecisionOf(interrupted, [], reworkAttention, reworkRuntime);
     expect(rework).toMatchObject({ category: 'rework-limit', deadline: null });
     expect(rework!.fact).toContain('DT 返工次数已达上限');
+  });
+
+  it('labels a superseded quality gate as cleanup instead of promising a new window', () => {
+    const state = workflowFixture();
+    const task = state.tasks.get('t_d')!;
+    const chain = state.chains.get(task.chainId)!;
+    const interrupted = { ...task, status: 'interrupted' as const };
+    const base = buildRuntimeView(state, interrupted);
+    const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+    const runtime = {
+      ...base,
+      stop: {
+        code: 'green-limit' as const, category: 'real-quality-failure' as const,
+        confidence: 'verified' as const,
+        detail: 'old GREEN window was superseded by the active contract',
+        evidenceRefs: ['quality-obligation:obligation-a'],
+      },
+      actions: [{
+        kind: 'continue' as const, target, interruptionId: 'int-superseded',
+        noteOptional: true, grantsWindow: false,
+      }],
+    };
+    const attention = taskAttentionOf(interrupted, [], runtime);
+    const decision = taskDecisionOf(interrupted, [], attention, runtime);
+    expect(decision).toMatchObject({ category: 'superseded-gate', title: '旧质量门禁已被取代' });
+    expect(decision!.options).toEqual(['清理已取代的旧门禁并继续']);
+    expect(decision!.suggestion).toContain('不会追加新窗口');
+    expect(taskWaitingOf(interrupted, chain, [], runtime)).toMatchObject({
+      waitingFor: '等待你的决定',
+      nextStep: '查看本卡事实、选项与后果后作出决定',
+    });
+
+    const chainDecision = chainDecisionOf(
+      chain, [], [interrupted], 'human-decision', '待你决定', null, null, null,
+      undefined, () => runtime,
+    );
+    expect(chainDecision).toMatchObject({ category: 'superseded-gate', title: '旧质量门禁已被取代' });
   });
 
   it('surfaces a completed review phase gate as a finite rework-window decision', () => {

@@ -66,7 +66,8 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
     pendingRevisionMap.set(request.taskId, [{ id: request.candidateId }]);
   }
   const chainDecision = chain && chainProgress
-    ? chainDecisionOf(chain, board.events, chainTasks, chainAttention, chainProgress, null, acceptance, audit, pendingRevisionMap)
+    ? chainDecisionOf(chain, board.events, chainTasks, chainAttention, chainProgress, null, acceptance, audit, pendingRevisionMap,
+      value => value.id === task.id ? runtime : buildRuntimeView(board, value))
     : null;
   const noticeKey = `${task.id}:${task.status}:${attention.kind}:${attention.reason ?? ''}`;
   const oneLineReceipt = (kind: 'error' | 'success' | 'info', icon: string, title: string, detail?: string) => {

@@ -23,6 +23,7 @@ import type {
 import { recoveryAdapter } from '../domain/block-recovery.js';
 import {
   canCheckEmptyRound, runtimeContinuationWindowReady, runtimeTargetKey, runtimeTerminalReviewGate,
+  runtimeLimitGateState,
 } from '../domain/runtime-execution.js';
 
 export type RuntimeViewLifecycle =
@@ -49,7 +50,14 @@ export type RuntimeViewStopReason = {
 } | null;
 
 export type RuntimeViewAction =
-  | { kind: 'continue'; target: RuntimeTarget; interruptionId: string; noteOptional: boolean }
+  | {
+      kind: 'continue';
+      target: RuntimeTarget;
+      interruptionId: string;
+      noteOptional: boolean;
+      /** True only when continuation grants a fresh finite quality window. */
+      grantsWindow?: boolean;
+    }
   | { kind: 'rotate-session'; target: RuntimeTarget; interruptionId: string; sessionId: string; requestId?: string }
   | { kind: 'disposition'; target: RuntimeTarget; dispositions: readonly string[]; reasonRequired: true }
   | { kind: 'comment'; target: RuntimeTarget }
@@ -136,7 +144,8 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
   const target: RuntimeTarget = { kind: 'task', chainId: task.chainId, taskId: task.id };
   const lifecycle = lifecycleOf(task);
   const ownStop = v2 ? latestInterruption(state, target) : null;
-  const reviewGate = v2 && !ownStop ? runtimeTerminalReviewGate(state, task) : null;
+  const terminalGate = v2 && !ownStop ? runtimeTerminalReviewGate(state, task) : null;
+  const reviewGate = v2 && chain?.status === 'executing' ? terminalGate : null;
   const stop = ownStop ?? reviewGate?.stop ?? null;
   const identity = v2 ? identityOf(state, target) : null;
   const actions: RuntimeViewAction[] = [];
@@ -177,25 +186,32 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
     // An interrupted card continues on the same card. The continuation note
     // is optional: an empty note still continues, and a note never replaces
     // the system stop reason.
+    const grantsWindow = ownStop.code === 'green-limit' || ownStop.code === 'rework-limit'
+      ? runtimeLimitGateState(state, target, ownStop).status === 'active'
+      : undefined;
     actions.push({
       kind: 'continue',
       target,
       interruptionId: ownStop.id,
       noteOptional: true,
+      ...(grantsWindow === undefined ? {} : { grantsWindow }),
     });
-  } else if (v2 && lifecycle === 'done' && reviewGate) {
+  } else if (v2 && chain?.status === 'executing' && lifecycle === 'done' && reviewGate) {
     // The completed review card stays immutable. Its phase gate is owned by
     // the live orchestration attempt; a trusted continuation grants the next
     // finite rework window and wakes the orchestrator for the same review.
+    const grantsWindow = runtimeLimitGateState(state, reviewGate.target, reviewGate.stop).status === 'active';
     actions.push({
       kind: 'continue',
       target: reviewGate.target,
       interruptionId: reviewGate.stop.id,
       noteOptional: true,
+      grantsWindow,
     });
   } else if (v2 && lifecycle === 'blocked') {
     const block = state.events.findLast(event => event.taskId === task.id && event.kind === 'task/blocked');
-    if (block && task.blockedEpochId && recoveryAdapter(state, task, block) !== 'unsupported') {
+    if (chain?.status === 'executing' && block && task.blockedEpochId
+      && recoveryAdapter(state, task, block) !== 'unsupported') {
       actions.push({ kind: 'disposition', target, dispositions: ['continue'], reasonRequired: true });
     }
   }

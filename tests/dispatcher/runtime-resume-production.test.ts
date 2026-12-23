@@ -320,6 +320,54 @@ describe('runtime pre-step activation', () => {
     expect(after.runtime.attempts.size).toBe(attemptsBefore);
     expect(after.events.some(event => event.kind === 'runtime/attempt-started')).toBe(false);
   });
+
+  it('bounds repeated blocked-dialogue comments and questions per turn', async () => {
+    const runtime = await runtimeSetup({ assignee: 'd', mode: 'execute' });
+    const blocked = await runtime.service.blockRuntimeTask(
+      runtime.identity, 'the D card needs a user decision before it can continue', 'permission-denied');
+    const rounds = runtime.service.snapshotSync().runtime.rounds;
+    const round = [...rounds.values()][0]!;
+    const policy = runtime.service.snapshotSync().runtime.adoptedChains.get(runtime.task.chainId)!;
+    expect(round.policySnapshot.maxCallsPerToolPerRound).toBe(policy.maxCallsPerToolPerRound);
+    await runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
+        content: [{ type: 'text', text: '请直接问我需要决定什么' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }));
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const base = {
+      agent: runtime.agent, signal: new AbortController().signal, arguments: {},
+    };
+    const next = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    const limit = policy.maxCallsPerToolPerRound;
+    for (let index = 0; index < limit; index++) {
+      await expect(execute({
+        ...base, name: 'kanban_comment', callId: `blocked-comment-${index}`,
+        arguments: { taskId: runtime.task.id, body: `dialogue-${index}` },
+      }, next))
+        .resolves.toMatchObject({ isError: false });
+    }
+    await expect(execute({
+      ...base, name: 'kanban_comment', callId: 'blocked-comment-over',
+      arguments: { taskId: runtime.task.id, body: 'over-budget' },
+    }, next))
+      .rejects.toThrow(/runtime:tool-limit/);
+    await expect(execute({ ...base, name: 'ask_user_question', callId: 'blocked-question-0' }, next))
+      .resolves.toMatchObject({ isError: false });
+    await expect(runtime.preStep({
+      agent: runtime.agent, turn: 3, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question-2', role: 'user', source: { kind: 'user', rpcId: 'rpc-2' },
+        content: [{ type: 'text', text: '再问一次' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    await expect(execute({
+      ...base, name: 'kanban_comment', callId: 'blocked-comment-new-turn',
+      arguments: { taskId: runtime.task.id, body: 'new-turn' },
+    }, next))
+      .resolves.toMatchObject({ isError: false });
+    expect(runtime.service.snapshotSync().tasks.get(runtime.task.id)).toMatchObject({
+      status: 'blocked', blockedEpochId: blocked.blockedEpochId,
+    });
+  });
   it('continues conversation after a completed task without reopening the attempt', async () => {
     const runtime = await runtimeSetup();
     await runtime.service.interruptRuntime(runtime.identity, {

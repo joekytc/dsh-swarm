@@ -574,6 +574,8 @@ describe('V2 rework window and lineage budget', () => {
     };
     expect(buildRuntimeView(blockedState, blockedState.tasks.get(review.id)!).actions.some(action => action.kind === 'continue'))
       .toBe(false);
+    await expect(service.archiveTask(review.id, 'human'))
+      .rejects.toThrow(/review card carries the current rework-limit phase gate/);
 
     // The gate release is server owned: a bare domain call may not clear it.
     await expect(service.waiveReview(review.id, 'p-task', 'human waiver closes the phase gate', 'human'))
@@ -602,6 +604,19 @@ describe('V2 rework window and lineage budget', () => {
     expect(await runtimeControlFor(service).continueFromBoard({
       requestId: 'stale-after-waiver', target: phaseTarget, expectedInterruptionId: interruption.id,
     }, quiescenceHostStub())).toMatchObject({ ok: false, code: 'stale-interruption' });
+  });
+
+  it('keeps a blocked chain from archiving the terminal review card that owns the gate', async () => {
+    const { service, chainId, review } = await seedExhaustedTerminalPtReview();
+    await handleReviewCompletion({
+      kanban: service,
+      configProvider: { getEffective: () => ({ dispatcher: { maxReworksPerRole: { pt: 3, dt: 3 } } }) } as never,
+    }, chainId, { phase: 'pt' } as unknown as ChainOrchestration,
+    service.snapshotSync().tasks.get(review.id)!, service.snapshotSync());
+    await service.blockChain(chainId, 'chain-level stop');
+
+    await expect(service.archiveTask(review.id, 'human'))
+      .rejects.toThrow(/review card carries the current rework-limit phase gate/);
   });
 
   it('clears a superseded orchestration interruption on phase advance', async () => {
@@ -824,7 +839,7 @@ describe('V2 rework window and lineage budget', () => {
     const revised = await reviseContractPolicyAndPlan(seeded);
     const carried = buildRuntimeView(service.snapshotSync(), service.snapshotSync().tasks.get(review.id)!).actions
       .find(action => action.kind === 'continue');
-    expect(carried).toMatchObject({ kind: 'continue', interruptionId: interruption.id });
+    expect(carried).toMatchObject({ kind: 'continue', interruptionId: interruption.id, grantsWindow: false });
     expect(runtimeQualityScopeForInterruption(service.snapshotSync(), phaseTarget, interruption)).toEqual([]);
     const continued = await runtimeControlFor(service).continueFromBoard({
       requestId: 'superseded-rework-continue', target: phaseTarget, expectedInterruptionId: interruption.id,

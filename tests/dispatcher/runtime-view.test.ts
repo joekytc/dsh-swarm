@@ -76,6 +76,18 @@ describe('shared runtime view', () => {
     });
   });
 
+  it('does not offer a blocked-card disposition while the chain itself is blocked', async () => {
+    const { service, chainId, taskId } = await chainFixture({ adopted: true });
+    await service.blockTask(taskId, 'runner-interrupted: offline', 'system');
+    await service.blockChain(chainId, 'stall watchdog stopped the chain');
+    const state = await service.snapshot();
+    const view = buildRuntimeView(state, state.tasks.get(taskId)!);
+
+    expect(state.chains.get(chainId)?.status).toBe('blocked');
+    expect(view.lifecycle).toBe('blocked');
+    expect(view.actions).toEqual([{ kind: 'none' }]);
+  });
+
   it('offers session rotation instead of continue when the stored session is gone', async () => {
     const { service, chainId, taskId } = await chainFixture({ adopted: true });
     const state = await service.snapshot();

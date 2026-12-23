@@ -151,4 +151,27 @@ describe('role /resume command registration', () => {
     expect(agent.commands.size).toBe(0);
     expect(() => dispose()).not.toThrow();
   });
+
+  it('retries a transient snapshot failure on the next agent lifecycle event', () => {
+    const tasks = new Map<string, { id: string; sessionId: string; resumeSessionId: string | null }>([
+      ['t_1', { id: 't_1', sessionId: 'kbn-t_1', resumeSessionId: null }],
+    ]);
+    let fail = true;
+    const kanban = {
+      snapshotSync: () => {
+        if (fail) throw new Error('store temporarily offline');
+        return { tasks };
+      },
+    };
+    const root = fakeRoot([]);
+    const dispose = registerRoleResumeCommands({ ctx: root as never, kanban: kanban as never });
+    const agent = agentWithCommands('kbn-t_1');
+    root.emit('agent/created', { agent });
+    expect(agent.commands.size).toBe(0);
+
+    fail = false;
+    root.emit('agent/status', { agent, status: 'idle' });
+    expect(agent.commands.get('resume')?.definitionId).toBe(ROLE_RESUME_DEFINITION_ID);
+    dispose();
+  });
 });

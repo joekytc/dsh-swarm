@@ -20,6 +20,15 @@ export function isReviewConclusionVoidBlockReason(reason: string): boolean {
   return METHOD_REVISION_BLOCK_REASON.test(reason) || reason === LEGACY_REVIEW_CONCLUSION_BLOCK_REASON;
 }
 
+/** A signed machine code is authoritative even when a newer producer writes a
+ *  non-legacy reason string. The runtime control still re-reads and validates
+ *  the persisted review conclusion before it grants this release. */
+function hasSignedMethodRevisionCode(block: KanbanEvent): boolean {
+  const fact = block.payload['failureFact'];
+  return !!fact && typeof fact === 'object' && !Array.isArray(fact)
+    && (fact as Record<string, unknown>)['code'] === 'method-revision-required';
+}
+
 export function isTerminalReviewKind(kind: string): boolean {
   return kind === 'review/passed' || kind === 'review/failed'
     || kind === 'review/gave-up' || kind === 'review/waived';
@@ -52,7 +61,8 @@ export function matchesPersistedReviewConclusionCondition(
     if (block.kind !== 'task/blocked' || block.author !== 'system'
       || block.taskId !== task.id || block.chainId !== task.chainId
       || task.status !== 'blocked' || task.chainId !== block.chainId) return false;
-    if (typeof reason !== 'string' || !isReviewConclusionVoidBlockReason(reason)
+    if (typeof reason !== 'string'
+      || (!isReviewConclusionVoidBlockReason(reason) && !hasSignedMethodRevisionCode(block))
       || canonicalDigest(reason) !== binding['reasonDigest']) return false;
     return true;
   } catch {

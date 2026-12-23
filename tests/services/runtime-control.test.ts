@@ -931,6 +931,67 @@ describe('KanbanService runtime lifecycle', () => {
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
   });
 
+  it('rejects a signed method-revision block when the recorded conclusion still has a legal blocking issue', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    (service as unknown as { readContractReviewResult: () => Promise<unknown> }).readContractReviewResult = async () => ({
+      acceptance: 'method-revision-required', verdict: null, evidenceRefs: [], gaps: [],
+      issues: [{
+        severity: 'high', title: 'The approved method cannot decide this delivery', resolved: false,
+        basis: 'target-a', problem: 'The approved method cannot decide this approved target.',
+      }],
+    });
+    const { signedFailureFact } = await import('../../src/domain/failure-write.js');
+    await service.blockTask(task.id,
+      'contract-v2 method-revision-required: preserve the accepted result and request a formal method revision through the controlled D path',
+      'system', {
+        fact: signedFailureFact('real-quality-failure', 'method-revision-required',
+          'contract-v2 method-revision-required: preserve the accepted result and request a formal method revision through the controlled D path'),
+      });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const refused = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'signed-review-conclusion-legal', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Release the legal method revision request',
+    }, 'authenticated-board-peer', host);
+    expect(refused).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+  });
+
+  it('releases a signed method-revision block with a non-legacy reason when its review conclusion is void', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    (service as unknown as { readContractReviewResult: () => Promise<unknown> }).readContractReviewResult = async () => null;
+    const { signedFailureFact } = await import('../../src/domain/failure-write.js');
+    await service.blockTask(task.id, 'method revision required', 'system', {
+      fact: signedFailureFact('real-quality-failure', 'method-revision-required', 'method revision required'),
+    });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const released = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'signed-review-conclusion-void-nonlegacy-reason', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'The recorded conclusion is no longer a legal blocker',
+    }, 'authenticated-board-peer', host);
+    expect(released).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+  });
+
   it('releases a card an agent blocked on its own judgment', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

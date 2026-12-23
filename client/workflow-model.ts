@@ -837,6 +837,7 @@ export type DecisionCategory =
   | 'audit-confirmation'
   | 'budget'
   | 'rework-limit'
+  | 'superseded-gate'
   | 'plan-revision'
   | 'd-revision-approval'
   | 'authorization'
@@ -1469,8 +1470,16 @@ function decisionCategoryOf(
 ): DecisionCategory {
   if (chainStatus === 'awaiting-human-acceptance') return 'human-acceptance';
   if (failureCode === 'revision-approval-required') return 'd-revision-approval';
-  if (runtime?.stop?.code === 'green-limit') return 'budget';
-  if (runtime?.stop?.code === 'rework-limit') return 'rework-limit';
+  const qualityContinuation = runtime?.actions.find(action =>
+    action.kind === 'continue' && (runtime.stop?.code === 'green-limit' || runtime.stop?.code === 'rework-limit'));
+  if (runtime?.stop?.code === 'green-limit') {
+    return qualityContinuation?.kind === 'continue' && qualityContinuation.grantsWindow === false
+      ? 'superseded-gate' : 'budget';
+  }
+  if (runtime?.stop?.code === 'rework-limit') {
+    return qualityContinuation?.kind === 'continue' && qualityContinuation.grantsWindow === false
+      ? 'superseded-gate' : 'rework-limit';
+  }
   if (taskStatus === 'interrupted' && runtime?.stop?.code === 'user-cancelled') return 'paused';
   if (/green-limit|budget|预算/i.test(reason)) return 'budget';
   if (/rework-limit|返工.*(?:上限|耗尽|超限)/i.test(reason)) return 'rework-limit';
@@ -1494,6 +1503,7 @@ function decisionCategoryLabel(category: DecisionCategory): string {
     case 'audit-confirmation': return '待确认产物归属';
     case 'budget': return '预算已耗尽';
     case 'rework-limit': return '返工已达上限';
+    case 'superseded-gate': return '旧质量门禁已被取代';
     case 'plan-revision': return '需修订已批准计划';
     case 'd-revision-approval': return '待批准方法修订';
     case 'authorization': return '需要授权';
@@ -1511,6 +1521,7 @@ function decisionSuggestionOf(category: DecisionCategory): string | null {
     case 'audit-confirmation': return '核对证据中的路径与来源后，再确认产物归属。';
     case 'budget': return '先确认失败是否属于同一验证项，再决定是否追加有限的验证预算。';
     case 'rework-limit': return '先核对未关闭的评审问题，再决定是否追加返工窗口。';
+    case 'superseded-gate': return '合同修订已取代旧质量窗口；继续只会清理旧门禁，不会追加新窗口。';
     case 'plan-revision': return '先核对修订对范围、风险和预算的影响，再批准或拒绝。';
     case 'd-revision-approval': return '先核对候选对批准方法、范围、风险和预算的影响，再在拥有者主会话通过 Ask Me 批准或拒绝。';
     case 'authorization': return '只对明确的权限和用途授予访问，不扩大授权范围。';
@@ -1528,6 +1539,7 @@ function decisionConsequenceOf(category: DecisionCategory): string {
     case 'audit-confirmation': return '不确认时，最终汇报保持阻塞。';
     case 'budget': return '不决定时，当前卡保持中断，不会继续执行验证。';
     case 'rework-limit': return '不决定时，当前评审阶段保持暂停，不会生成下一轮返工。';
+    case 'superseded-gate': return '不决定时，旧门禁保持原状，不会自动继续或消耗新预算。';
     case 'plan-revision': return '不决定时，当前任务保持阻塞，不会使用未批准的计划或方法。';
     case 'd-revision-approval': return '不决定时，D 保持阻塞，不会使用未批准的方法执行。';
     case 'authorization': return '不授权时，当前任务保持阻塞，不会执行越界操作。';
@@ -1545,6 +1557,7 @@ function decisionOptionsOf(category: DecisionCategory): string[] {
     case 'audit-confirmation': return [AUDIT_OPTION];
     case 'budget': return [BUDGET_OPTION];
     case 'rework-limit': return [REWORK_OPTION];
+    case 'superseded-gate': return ['清理已取代的旧门禁并继续'];
     case 'plan-revision': return [REVISION_FOLLOWUP_OPTION];
     case 'd-revision-approval': return [D_REVISION_APPROVAL_OPTION];
     case 'authorization': return [AUTHORIZATION_OPTION];
@@ -1673,6 +1686,8 @@ export function taskDecisionOf(
       const roleRef = runtime?.stop?.evidenceRefs.find(ref => ref.startsWith('rework-role:'))?.slice('rework-role:'.length);
       const role = roleRef ? roleRef.toUpperCase() : '评审';
       fact = reason || `${role} 返工次数已达上限，需要你决定是否授予新的有限返工窗口。`;
+    } else if (category === 'superseded-gate') {
+      fact = reason || '当前合同修订已取代旧质量窗口；继续会清理旧门禁，不会追加新窗口。';
     }
     const view = decisionViewOf({
       category,
@@ -1695,6 +1710,7 @@ export function chainDecisionOf(
   acceptance: ChainAcceptanceView | null,
   audit: ChainWorkflowView['audit'],
   revisionCandidatesByTask?: ReadonlyMap<string, readonly unknown[]>,
+  runtimeOf?: (task: Task) => RuntimeView | null,
 ): DecisionView | null {
   const pendingAudit = audit !== null && !audit.confirmed && !audit.resolved;
   if (attention !== 'human-decision' && progressLabel !== '待审批' && progressLabel !== '待人工验收' && !pendingAudit) return null;
@@ -1745,13 +1761,14 @@ export function chainDecisionOf(
     };
   }
   const humanTasks = tasks.filter(task => task.status === 'blocked' || task.status === 'failed' || task.status === 'interrupted');
-  const first = humanTasks.find(task => taskAttentionOf(task, events).kind === 'human-decision');
+  const attentionOf = (task: Task) => taskAttentionOf(task, events, runtimeOf?.(task) ?? null);
+  const first = humanTasks.find(task => attentionOf(task).kind === 'human-decision');
   if (!first) return null;
-  const taskAttention = taskAttentionOf(first, events);
+  const taskAttention = attentionOf(first);
   const failure = taskFailurePayloadOf(first, events);
   const reason = (taskAttention.reason || failure.reason).trim();
-  const category = decisionCategoryOf(reason, first.status, null, chain.status, failure.category, failure.failureFactCode);
-  const humanCount = humanTasks.filter(task => taskAttentionOf(task, events).kind === 'human-decision').length;
+  const category = decisionCategoryOf(reason, first.status, runtimeOf?.(first) ?? null, chain.status, failure.category, failure.failureFactCode);
+  const humanCount = humanTasks.filter(task => attentionOf(task).kind === 'human-decision').length;
   if (category === 'd-revision-approval') {
     const candidateId = pendingRevisionCandidateId(first, events, failure, revisionCandidatesByTask?.get(first.id));
     const detail = dRevisionDecisionFact(candidateId);
@@ -1788,6 +1805,13 @@ export function taskWaitingOf(
   if (task.status === 'done') {
     if (runtime?.stop?.code === 'rework-limit') {
       const action = runtime.actions.find(candidate => candidate.kind === 'continue');
+      if (action?.kind === 'continue' && action.grantsWindow === false) {
+        return {
+          waitingFor: '旧返工门禁待清理',
+          nextStep: '旧窗口已被合同修订取代，继续只会清理门禁，不会追加新窗口',
+          risk: runtime.stop.detail || null,
+        };
+      }
       return {
         waitingFor: '返工窗口审批',
         nextStep: action?.target.kind === 'orchestration'
@@ -2068,7 +2092,7 @@ export function deriveWorkflowBoard(
       : null;
     const chainDecision = chainDecisionOf(
       chain, state.events, chainTasks, chainAttention, chainProgress, blockedSummary(chain.id, state), acceptance, audit,
-      pendingRevisions,
+      pendingRevisions, runtimeOf,
     );
     const chainWaiting = chainWaitingOf({
       chain,

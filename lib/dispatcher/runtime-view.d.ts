@@ -35,6 +35,8 @@ export type RuntimeViewAction = {
     target: RuntimeTarget;
     interruptionId: string;
     noteOptional: boolean;
+    /** True only when continuation grants a fresh finite quality window. */
+    grantsWindow?: boolean;
 } | {
     kind: 'rotate-session';
     target: RuntimeTarget;

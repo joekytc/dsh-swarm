@@ -160,12 +160,25 @@ export function registerRoleResumeCommands(args: {
   };
   if (typeof listeners.on !== 'function') return () => {};
   const disposers = new Map<object, () => void>();
+  const pendingAgents = new Set<object>();
+  const retryAttempts = new Map<object, number>();
+  const MAX_INSTALL_RETRIES = 3;
   const install = (agent: unknown): void => {
     if (!agent || typeof agent !== 'object' || disposers.has(agent)) return;
+    const agentObject = agent as object;
     const sessionId = invocationSessionId(agent);
-    let taskId: string | null;
-    try { taskId = roleResumeTaskForSession(args.kanban, sessionId); } catch { taskId = null; }
-    if (!taskId) return;
+    let taskId: string | null = null;
+    let readFailed = false;
+    try { taskId = roleResumeTaskForSession(args.kanban, sessionId); } catch { readFailed = true; }
+    if (!taskId) {
+      // A transient projection read failure must not permanently remove the
+      // legal /resume entry from a live role session. Keep the candidate for
+      // bounded lifecycle retries; a definite no-match is not retried.
+      if (readFailed && sessionId && (retryAttempts.get(agentObject) ?? 0) < MAX_INSTALL_RETRIES) {
+        pendingAgents.add(agentObject);
+      }
+      return;
+    }
     const agentCtx = agentCtxOf(agent);
     const commands = resolveCommands(agentCtx);
     if (!commands || typeof commands.register !== 'function') return;
@@ -173,11 +186,17 @@ export function registerRoleResumeCommands(args: {
       if (typeof commands.find !== 'function') return undefined;
       try { return commands.find(agent, ROLE_RESUME_COMMAND_NAME); } catch { return undefined; }
     })();
-    if (existing?.definitionId === ROLE_RESUME_DEFINITION_ID) return;
+    if (existing?.definitionId === ROLE_RESUME_DEFINITION_ID) {
+      pendingAgents.delete(agentObject);
+      retryAttempts.delete(agentObject);
+      return;
+    }
     const definition = buildRoleResumeDefinition({ agent, taskId, kanban: args.kanban, ctx: args.ctx });
     try {
       const disposer = commands.register(definition);
       disposers.set(agent, typeof disposer === 'function' ? disposer as () => void : () => {});
+      pendingAgents.delete(agentObject);
+      retryAttempts.delete(agentObject);
     } catch (error) {
       const after = (() => {
         if (typeof commands.find !== 'function') return undefined;
@@ -192,7 +211,20 @@ export function registerRoleResumeCommands(args: {
     if (!agent || typeof agent !== 'object') return;
     const dispose = disposers.get(agent);
     disposers.delete(agent);
+    pendingAgents.delete(agent);
+    retryAttempts.delete(agent);
     try { dispose?.(); } catch { /* agent scope teardown already released the registration */ }
+  };
+  const retryPending = (agent: unknown): void => {
+    if (!agent || typeof agent !== 'object' || !pendingAgents.has(agent)) return;
+    const attempts = (retryAttempts.get(agent) ?? 0) + 1;
+    retryAttempts.set(agent, attempts);
+    pendingAgents.delete(agent);
+    install(agent);
+    if (!disposers.has(agent) && (retryAttempts.get(agent) ?? 0) >= MAX_INSTALL_RETRIES) {
+      pendingAgents.delete(agent);
+      retryAttempts.delete(agent);
+    }
   };
   const listenerDisposers: Array<() => void> = [];
   const createdDispose = listeners.on('agent/created', (payload) => {
@@ -200,6 +232,13 @@ export function registerRoleResumeCommands(args: {
     return undefined;
   });
   if (typeof createdDispose === 'function') listenerDisposers.push(createdDispose as () => void);
+  for (const eventName of ['agent/status', 'agent/inbox/inserted'] as const) {
+    const dispose = listeners.on(eventName, (payload) => {
+      retryPending((payload as { agent?: unknown } | undefined)?.agent);
+      return undefined;
+    });
+    if (typeof dispose === 'function') listenerDisposers.push(dispose as () => void);
+  }
   const disposedDispose = listeners.on('agent/disposed', (payload) => {
     disposeAgent((payload as { agent?: unknown } | undefined)?.agent);
     return undefined;
