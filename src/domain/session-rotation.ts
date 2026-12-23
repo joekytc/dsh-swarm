@@ -10,3 +10,18 @@ export function nextRotatedSessionId(task: Pick<Task, 'id' | 'sessionId' | 'sess
 export function isTaskSessionIncarnation(taskId: string, sessionId: string): boolean {
   return sessionId === `kbn-${taskId}` || new RegExp(`^kbn-${taskId}-r[1-9][0-9]*$`).test(sessionId);
 }
+
+/**
+ * Resolve the owning task id from a task role session id.
+ *
+ * A role session is `kbn-<taskId>` or a rotated incarnation
+ * `kbn-<taskId>-r<N>`; both name the same card. Orchestration sessions
+ * (`kbn-v-<chainId>`) and unrelated ids return null.
+ */
+export function taskIdFromRoleSessionId(sessionId: string | null | undefined): string | null {
+  if (typeof sessionId !== 'string' || !sessionId.startsWith('kbn-') || sessionId.startsWith('kbn-v-')) return null;
+  const rest = sessionId.slice('kbn-'.length);
+  if (!rest) return null;
+  const rotated = /^(.*)-r[1-9][0-9]*$/.exec(rest);
+  return rotated ? rotated[1]! : rest;
+}

@@ -58,6 +58,19 @@ describe('role boundary execution', () => {
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/${buildRepoSlug(dirs[0]!)}/${own.chainId}/${own.id}.md` }, agent })).toBeUndefined();
   });
 
+  it('a rotated session incarnation keeps the same role task binding', async () => {
+    const { service, own } = await cards();
+    const guard = buildCompletedRoleSessionGuard(service);
+    const sessionId = `kbn-${own.id}-r1`;
+    const agent = { id: sessionId, session: { header: { id: sessionId, agentPreset: 'kanban-w', cwd: '/repo' } } };
+    expect(guard({ name: 'kanban_show', arguments: { taskId: own.id }, agent })).toBeUndefined();
+    expect(guard({ name: 'kanban_get_execution_contract', arguments: {}, agent })).toBeUndefined();
+    expect(guard({ name: 'kanban_comment', arguments: { taskId: 't_other' }, agent })).toMatch(/bound task/);
+    const other = `kbn-t_other-r2`;
+    expect(guard({ name: 'bash', arguments: { command: 'git status' }, agent: { id: other, session: { header: { id: other, agentPreset: 'kanban-w', cwd: '/repo' } } } }))
+      .toMatch(/unknown bound task/);
+  });
+
   it.each(['w', 'd'] as const)('interrupted V2 %s sessions stay read-only after reopening', async assignee => {
     const dir = mkdtempSync(join(tmpdir(), 'role-w2-interrupted-'));
     dirs.push(dir);

@@ -2,6 +2,7 @@
 // 工作区活动只读判定：判断交付工作区当前是否仍被宿主会话使用。
 import { resolve } from 'node:path';
 import { canonical } from './merge-git.js';
+import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 
 export interface WorktreeActivityAgent {
   readonly id: string;
@@ -19,7 +20,7 @@ export function verifyWorktreeHasNoLiveActivity(
   worktreeDir: string,
   agents: readonly WorktreeActivityAgent[],
 ): boolean {
-  const own = agents.filter(agent => agent.id === `kbn-${taskId}`);
+  const own = agents.filter(agent => taskIdFromRoleSessionId(agent.id) === taskId);
   if (!own.every(agent => agent.status === 'idle' || agent.status === 'terminated')) return false;
   for (const agent of agents) {
     if (agent.status === 'idle' || agent.status === 'terminated') continue;

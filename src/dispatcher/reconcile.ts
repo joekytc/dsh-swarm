@@ -69,7 +69,7 @@ export async function reconcileOrphanRunningTasks(
   const agentsSvc = agents as { get?(id: string): unknown } | undefined;
   const handled: string[] = [];
   for (const t of orphans) {
-    const live = typeof agentsSvc?.get === 'function' ? agentsSvc.get('kbn-' + t.id) : undefined;
+    const live = typeof agentsSvc?.get === 'function' ? agentsSvc.get(t.sessionId || 'kbn-' + t.id) : undefined;
     if (live) {
       // 宿主注册表命中 → 会话仍 live（热重载世界），本进程真在跑，跳过不收敛
       logToFile(logFile, '[orphan-reconcile] skip live session task=' + t.id + ' (host reload, session alive)');

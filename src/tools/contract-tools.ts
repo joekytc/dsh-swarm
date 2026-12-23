@@ -16,6 +16,7 @@ import type { BoardState, Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 import { runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
+import { isTaskSessionIncarnation } from '../domain/session-rotation.js';
 
 export interface ContractExecutionFactoryInput {
   taskId: string;
@@ -133,7 +134,7 @@ function sessionIdentity(exec: ToolExecContext | undefined, boundTaskId: string)
   if (typeof sessionId !== 'string' || !sessionId.trim()) {
     throw new Error('permission denied: missing host session id');
   }
-  if (sessionId !== `kbn-${boundTaskId}`) {
+  if (!isTaskSessionIncarnation(boundTaskId, sessionId)) {
     throw new Error('permission denied: host session is not bound to this task');
   }
   const agentCwd = typeof header['cwd'] === 'string' && header['cwd'].trim()

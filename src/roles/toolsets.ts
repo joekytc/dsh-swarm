@@ -23,6 +23,7 @@ import { CODE_FILE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { resolveDtReviewRepoRoots } from '../domain/dt-recheck.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
+import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 import { evaluateInlineScript, evaluateShellCommand, type ShellGuardVerdict } from '../domain/command-effect.js';
 import { brandScopedTool, registerScopedToolIdempotent } from './scoped-tool-registration.js';
 export { isRoleComposed };
@@ -622,17 +623,19 @@ export function buildCompletedRoleSessionGuard(
     const roleSession = [ownId, parentId].find((id) => typeof id === 'string' && /^kbn-t_/.test(id)) as string | undefined;
     const marker = getSessionComposition(agent);
     const markerTaskId = marker && typeof marker === 'object' ? marker.taskId : undefined;
+    const roleTaskId = taskIdFromRoleSessionId(roleSession);
     if (typeof agent?.id === 'string' && typeof header?.id === 'string' && agent.id.startsWith('kbn-') && header.id.startsWith('kbn-') && agent.id !== header.id) {
       return 'permission denied: conflicting role session identity';
     }
-    if (roleSession && markerTaskId && roleSession.slice(4) !== markerTaskId) return 'permission denied: conflicting role task binding';
+    if (roleSession && !roleTaskId) return 'permission denied: unknown role session identity';
+    if (roleTaskId && markerTaskId && roleTaskId !== markerTaskId) return 'permission denied: conflicting role task binding';
     if (!roleSession && !markerTaskId) {
       if ([ownId, parentId].some((id) => typeof id === 'string' && id.startsWith('kbn-') && !id.startsWith('kbn-v-'))) {
         return 'permission denied: unknown role session identity';
       }
       return undefined;
     }
-    const taskId = roleSession ? roleSession.slice(4) : markerTaskId!;
+    const taskId = roleTaskId ?? markerTaskId!;
     const name = String(execution.name ?? '');
     const taskState = kanban.snapshotSync();
     const task = taskState.tasks.get(taskId);
@@ -860,9 +863,9 @@ export function buildSubagentTreeGuard(deps: SubagentGuardDeps = {}): (execution
     // parentSession 是主会话或缺失（非 kbn- 前缀），chainId 解析不到 → 空，若误拦
     // 会把 DT 评审写入（wiki_write projects/<repoSlug>/<chain>/review/...）拒掉 → 直接放行。
     const parent = header.parentSession;
-    if (typeof parent !== 'string' || !parent.startsWith('kbn-')) return undefined;
+    const taskId = taskIdFromRoleSessionId(typeof parent === 'string' ? parent : undefined);
+    if (!taskId) return undefined;
     const sessionRoot = header.cwd || '/';
-    const taskId = parent.slice('kbn-'.length);
     const scope = dtTaskScopes.get(taskId);
     const chainId = deps.getTaskChainId?.(taskId) ?? scope?.chainId ?? '';
     const repoRoot = scope?.repoRoots.length ? scope.repoRoots : sessionRoot;
