@@ -334,7 +334,7 @@ export class Dispatcher {
       }
       if (t.status === 'ready' || t.status === 'todo') {
         const chain = state.chains.get(t.chainId);
-        if (chain?.executionContractVersion === 2) this.launchTaskRun(t.id, () => this.runV2Task(t.id, generation), t.chainId);
+        if (chain?.executionContractVersion === 2 && chain.status === 'executing') this.launchTaskRun(t.id, () => this.runV2Task(t.id, generation), t.chainId);
         // A non-V2 chain is archived/read-only: its cards stay visible and
         // replayable, but no new work starts on them. This is the single
         // dispatch gate that makes "V2-only" true without deleting history.
@@ -342,7 +342,8 @@ export class Dispatcher {
       } else if (t.status === 'failed' && t.attempts < this.maxRetries) {
         // failed 重派——AgentRunner 内 claim→running + resume 同一会话
         // Only V2 chains dispatch; a legacy `failed` card stays as history.
-        if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
+        const failedChain = state.chains.get(t.chainId);
+        if (failedChain?.executionContractVersion === 2 && failedChain.status === 'executing') {
           this.launchTaskRun(t.id, async () => {
             if (generation !== this.purgeGeneration) return;
             await this.runner.runTask(t.id);
@@ -350,7 +351,8 @@ export class Dispatcher {
         }
       } else if (t.status === 'failed') {
         // attempts≥maxRetries 熔断 blocked(gave_up)，人工介入
-        if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
+        const expiredChain = state.chains.get(t.chainId);
+        if (expiredChain?.executionContractVersion === 2 && expiredChain.status === 'executing') {
           await this.kanban.blockTask(t.id, 'gave_up: max retries', 'system', {
             fact: signedFailureFact('real-quality-failure', 'retry-exhausted',
               'gave_up: max retries',
@@ -404,6 +406,7 @@ export class Dispatcher {
     if (generation !== this.purgeGeneration) return;
     const task = state.tasks.get(taskId);
     if (!task || (task.status !== 'todo' && task.status !== 'ready')) return;
+    if (state.chains.get(task.chainId)?.status !== 'executing') return;
     const target: RuntimeTargetTask = { kind: 'task', chainId: task.chainId, taskId };
     const key = runtimeTargetKey(target);
     let current = state.runtime.currentByTarget.get(key);

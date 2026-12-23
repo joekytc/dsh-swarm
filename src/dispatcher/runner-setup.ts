@@ -186,6 +186,7 @@ export function createTaskSetup(
       const setupAgent = agent as object;
       let activatedContext: { attemptKey: string; digest: string } | null = null;
       let pausedChat: { turn: number; interruptionId: string; attemptKey: string } | undefined;
+      let blockedChat: { turn: number; taskId: string; attemptKey: string } | undefined;
       const runtimeCallIds = new Set<string>();
       const runtimeCallOutcomes = new Map<string, { signatureDigest: string; result: Promise<ToolExecutionResult> }>();
       const resolveRuntimeIdentity = (candidate?: object): RuntimeIdentity => {
@@ -213,15 +214,34 @@ export function createTaskSetup(
         }
         const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
         const current = state.runtime.currentByTarget.get(runtimeTargetKey(identity.target));
+        const attemptKeyForChat = runtimeAttemptKey(identity);
+        const userMessage = [...payload.messages].reverse().find(message => {
+          if (!message || typeof message !== 'object') return false;
+          const row = message as { source?: { kind?: unknown } };
+          return row.source?.kind === 'user';
+        });
+        if (boundTask?.chainId === task.chainId && boundTask.status === 'blocked') {
+          const blockedContinuation = blockedChat?.taskId === task.id
+            && blockedChat.attemptKey === attemptKeyForChat && blockedChat.turn === payload.turn;
+          const blockedFreshInput = !!userMessage && (!blockedChat || blockedChat.taskId !== task.id
+            || blockedChat.attemptKey !== attemptKeyForChat || payload.turn > blockedChat.turn);
+          if (blockedFreshInput || blockedContinuation) {
+            // A blocked card can hold a dialogue-only turn for the user and the
+            // D ask_user_question tool regardless of whether its previous
+            // attempt is still reserved/active or already settled. It never
+            // activates, reserves, or reopens any runtime attempt.
+            blockedChat = { turn: payload.turn, taskId: task.id, attemptKey: attemptKeyForChat };
+            return next();
+          }
+          (payload.agent as { cancel?: (cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) => void }).cancel?.({
+            kind: 'hook', reason: '本卡已阻塞，请查看看板或在本会话输入 /resume（可附描述）。',
+          }, { keepInbox: false });
+          throw new Error('[runtime:terminal-attempt] runtime task is blocked; only a fresh user dialogue turn is allowed');
+        }
         if (attempt?.status === 'settled'
           || !current || current.roundId !== identity.roundId || current.attemptId !== identity.attemptId) {
           const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
           const interruptionId = current?.interruptionId ?? null;
-          const userMessage = [...payload.messages].reverse().find(message => {
-            if (!message || typeof message !== 'object') return false;
-            const row = message as { source?: { kind?: unknown } };
-            return row.source?.kind === 'user';
-          });
           const taskStatus = boundTask?.status;
           const stop = interruptionId ? state.runtime.interruptions.get(interruptionId) : undefined;
           const matchingStop = stop?.identity && runtimeAttemptKey(stop.identity) === runtimeAttemptKey(identity)
@@ -243,6 +263,7 @@ export function createTaskSetup(
           throw new Error('[runtime:terminal-attempt] runtime attempt is terminal; continue in this role card to open a new attempt');
         }
         pausedChat = undefined;
+        blockedChat = undefined;
         const decision = await next();
         if (decision.kind !== 'enter') return decision;
         const attemptKey = runtimeAttemptKey(identity);
@@ -282,10 +303,16 @@ export function createTaskSetup(
         const chatting = completedTask?.status === 'interrupted' && pausedChat
           && pausedChat.attemptKey === runtimeAttemptKey(identity)
           && pausedChat.interruptionId === completedState.runtime.currentByTarget.get(runtimeTargetKey(identity.target))?.interruptionId;
-        if (completedTask?.chainId === task.chainId && (chatting || completedTask.status === 'done' || completedTask.status === 'archived')) {
-          if (!isCompletedRoleReadTool(execution.name) && !isRoleDialogueTool(execution.name)) throw new Error(chatting
-            ? '任务已中断，当前仅可查询和对话。请在本会话输入 /resume 恢复执行。'
-            : '任务已完成，当前角色会话不能修改任务或执行写操作。');
+        const blockedDialogue = completedTask?.status === 'blocked' && blockedChat
+          && blockedChat.taskId === completedTask.id
+          && blockedChat.attemptKey === runtimeAttemptKey(identity);
+        if (completedTask?.chainId === task.chainId
+          && (chatting || blockedDialogue || completedTask.status === 'done' || completedTask.status === 'archived')) {
+          if (!isCompletedRoleReadTool(execution.name) && !isRoleDialogueTool(execution.name) && !(blockedDialogue && execution.name === 'kanban_comment')) {
+            throw new Error(chatting || blockedDialogue
+              ? '任务已中断或阻塞，当前仅可查询和对话。请在本会话输入 /resume 恢复执行。'
+              : '任务已完成，当前角色会话不能修改任务或执行写操作。');
+          }
           const denial = buildCompletedRoleSessionGuard(deps.kanban)({ name: execution.name, arguments: execution.arguments, agent: executionAgent });
           if (denial) throw new Error(denial);
           return next();

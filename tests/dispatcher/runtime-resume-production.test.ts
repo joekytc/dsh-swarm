@@ -5,17 +5,18 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { runtimeAttemptKey } from '../../src/domain/runtime-execution.js';
+import { signedFailureFact } from '../../src/domain/failure-write.js';
 import { bindRuntimeActivation, createTaskSetup } from '../../src/dispatcher/runner-setup.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { bindRuntimeIdentity, runtimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
 import type { RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
-import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-async function runtimeSetup() {
+async function runtimeSetup(options: { assignee?: 'v' | 'd'; mode?: 'kb' | 'execute' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'runtime-pre-step-'));
   dirs.push(dir);
   const fixture = contractFixture();
@@ -34,7 +35,9 @@ async function runtimeSetup() {
     problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
   }, 'human');
   await service.approveSpecCard(spec.id, 'human');
-  const task = await service.createTask({ chainId: chain.id, title: 'V', assignee: 'v', mode: 'kb' }, 'v');
+  const task = await seedV2TaskStateForDownstreamTest(service, {
+    chainId: chain.id, title: 'V', assignee: options.assignee ?? 'v', mode: options.mode ?? 'kb',
+  }, 'v');
   const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
   const round = await service.openRuntimeRound(target);
   const identity = await service.reserveRuntimeAttempt(target, round.id);
@@ -59,6 +62,7 @@ async function runtimeSetup() {
     },
     find(_agent: unknown, name: string) { return commands.get(name); },
   });
+  hostServices.set('agentPresets', { mount: async () => undefined });
   const agentCtx = {
     tools: toolRegistry,
     get(name: string) { return name === 'tools' ? toolRegistry : hostServices.get(name); },
@@ -236,6 +240,85 @@ describe('runtime pre-step activation', () => {
     expect(state.tasks.get(runtime.task.id)?.status).toBe('interrupted');
     expect(state.runtime.continueReceipts.size).toBe(0);
     expect(state.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
+  });
+
+  it('allows a blocked D card to ask the user without reopening or executing the card', async () => {
+    const runtime = await runtimeSetup({ assignee: 'd', mode: 'execute' });
+    const blocked = await runtime.service.blockRuntimeTask(
+      runtime.identity, 'the D card needs a user decision before it can continue', 'permission-denied');
+    expect(blocked.status).toBe('blocked');
+    const before = runtime.service.snapshotSync();
+    const roundsBefore = before.runtime.rounds.size;
+    const attemptsBefore = before.runtime.attempts.size;
+    const cancel = vi.spyOn(runtime.agent, 'cancel');
+    await expect(runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
+        content: [{ type: 'text', text: '请直接问我需要决定什么' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    expect(cancel).not.toHaveBeenCalled();
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const exec = { agent: runtime.agent, signal: new AbortController().signal, callId: 'blocked-dialogue', arguments: {} };
+    const next = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    await expect(execute({ ...exec, name: 'ask_user_question' }, next)).resolves.toMatchObject({ isError: false });
+    await expect(execute({ ...exec, callId: 'blocked-read', name: 'kanban_chain' }, next)).resolves.toMatchObject({ isError: false });
+    for (const name of ['bash', 'write', 'kanban_complete']) {
+      await expect(execute({ ...exec, callId: 'blocked-' + name, name }, next)).rejects.toThrow(/中断或阻塞/);
+    }
+    expect(next).toHaveBeenCalledTimes(2);
+    // A same-turn follow-up step stays dialogue-only and never activates.
+    await expect(runtime.preStep({ agent: runtime.agent, turn: 2, step: 2, signal: new AbortController().signal,
+      messages: [] }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    const after = runtime.service.snapshotSync();
+    expect(after.tasks.get(runtime.task.id)).toMatchObject({ status: 'blocked', blockedEpochId: blocked.blockedEpochId });
+    expect(after.runtime.rounds.size).toBe(roundsBefore);
+    expect(after.runtime.attempts.size).toBe(attemptsBefore);
+    expect(after.events.some(event => event.kind === 'runtime/attempt-started')).toBe(false);
+  });
+
+  it('allows blocked D ask-user while the signed block keeps the attempt reserved', async () => {
+    const runtime = await runtimeSetup({ assignee: 'd', mode: 'execute' });
+    const beforeBlock = runtime.service.snapshotSync();
+    const attemptBefore = beforeBlock.runtime.attempts.get(runtimeAttemptKey(runtime.identity));
+    expect(attemptBefore?.status).toBe('reserved');
+    const blocked = await runtime.service.blockTask(
+      runtime.task.id,
+      'gave_up: protocol_violation after 2 review cycles without complete/block',
+      'system',
+      { fact: signedFailureFact('real-quality-failure', 'protocol-violation-exhausted', 'protocol violation budget exhausted') },
+    );
+    expect(blocked.status).toBe('blocked');
+    const blockedState = runtime.service.snapshotSync();
+    // The signed block writes task/blocked without settling the reserved attempt.
+    expect(blockedState.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('reserved');
+    expect(blockedState.tasks.get(runtime.task.id)).toMatchObject({ status: 'blocked', blockedEpochId: blocked.blockedEpochId });
+
+    const roundsBefore = blockedState.runtime.rounds.size;
+    const attemptsBefore = blockedState.runtime.attempts.size;
+    const cancel = vi.spyOn(runtime.agent, 'cancel');
+    await expect(runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
+        content: [{ type: 'text', text: '请直接问我需要决定什么' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    expect(cancel).not.toHaveBeenCalled();
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const exec = { agent: runtime.agent, signal: new AbortController().signal, callId: 'blocked-reserved-dialogue', arguments: {} };
+    const next = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    await expect(execute({ ...exec, name: 'ask_user_question' }, next)).resolves.toMatchObject({ isError: false });
+    await expect(execute({ ...exec, callId: 'blocked-reserved-read', name: 'kanban_chain' }, next)).resolves.toMatchObject({ isError: false });
+    for (const name of ['bash', 'write', 'kanban_complete']) {
+      await expect(execute({ ...exec, callId: 'blocked-reserved-' + name, name }, next)).rejects.toThrow(/中断或阻塞/);
+    }
+    expect(next).toHaveBeenCalledTimes(2);
+    await expect(runtime.preStep({ agent: runtime.agent, turn: 2, step: 2, signal: new AbortController().signal,
+      messages: [] }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    const after = runtime.service.snapshotSync();
+    expect(after.tasks.get(runtime.task.id)).toMatchObject({ status: 'blocked', blockedEpochId: blocked.blockedEpochId });
+    expect(after.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('reserved');
+    expect(after.runtime.rounds.size).toBe(roundsBefore);
+    expect(after.runtime.attempts.size).toBe(attemptsBefore);
+    expect(after.events.some(event => event.kind === 'runtime/attempt-started')).toBe(false);
   });
   it('continues conversation after a completed task without reopening the attempt', async () => {
     const runtime = await runtimeSetup();

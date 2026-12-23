@@ -1,6 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { KanbanService } from '../domain/kanban-service.js';
-import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 import { runtimeControlFor, type RoleResumeCommandResult } from '../services/runtime-control.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 
@@ -139,11 +138,10 @@ export function roleResumeTaskForSession(
   sessionId: string | null | undefined,
 ): string | null {
   if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
-  const taskId = taskIdFromRoleSessionId(sessionId);
-  if (!taskId) return null;
-  const task = kanban.snapshotSync().tasks.get(taskId);
-  if (!task) return null;
-  return task.sessionId === sessionId || task.resumeSessionId === sessionId ? taskId : null;
+  const state = kanban.snapshotSync();
+  const matches = [...state.tasks.values()].filter(task =>
+    task.sessionId === sessionId || task.resumeSessionId === sessionId);
+  return matches.length === 1 ? matches[0]!.id : null;
 }
 
 /**

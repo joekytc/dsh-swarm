@@ -66,12 +66,17 @@ describe('role /resume command registration', () => {
     const tasks = new Map<string, { id: string; sessionId: string; resumeSessionId: string | null }>([
       ['t_1', { id: 't_1', sessionId: 'kbn-t_1', resumeSessionId: null }],
       ['t_2', { id: 't_2', sessionId: 'kbn-t_2-r1', resumeSessionId: null }],
+      ['t_3', { id: 't_3', sessionId: 'kbn-t_3', resumeSessionId: 'kbn-t_old' }],
+      ['t_4', { id: 't_4', sessionId: 'kbn-t_4', resumeSessionId: 'kbn-t_shared' }],
+      ['t_5', { id: 't_5', sessionId: 'kbn-t_5', resumeSessionId: 'kbn-t_shared' }],
     ]);
     const kanban = { snapshotSync: () => ({ tasks }) };
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_1')).toBe('t_1');
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2-r1')).toBe('t_2');
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2')).toBeNull();
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2-r2')).toBeNull();
+    expect(roleResumeTaskForSession(kanban as never, 'kbn-t_old')).toBe('t_3');
+    expect(roleResumeTaskForSession(kanban as never, 'kbn-t_shared')).toBeNull();
     expect(roleResumeTaskForSession(kanban as never, 'kbn-v-ch_1')).toBeNull();
     expect(roleResumeTaskForSession(kanban as never, 'session-main')).toBeNull();
   });

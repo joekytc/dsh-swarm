@@ -454,6 +454,36 @@ describe('KanbanService runtime lifecycle', () => {
     expect(read().tasks.get(task.id)?.status).toBe('blocked');
   });
 
+  it('refuses /resume and board disposition when the owning chain is blocked', async () => {
+    const { service, store, task, target, chain } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'runner-interrupted: process restarted', 'system');
+    await service.blockChain(chain.id, 'stall watchdog stopped the chain');
+    const block = service.snapshotSync().events.findLast(event => event.taskId === task.id && event.kind === 'task/blocked')!;
+    const epoch = (block.payload.blockEpoch as { id: string }).id;
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId, false);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const control = runtimeControlFor(service);
+
+    expect(await control.resumeFromRoleCommand({
+      sessionId: identity.sessionId, taskId: task.id, commandId: 'cmd-chain-blocked', continuationNote: '尝试绕过链级阻塞',
+    }, host)).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(await control.applyBlockedDispositionFromBoard({
+      requestId: 'board-chain-blocked', taskId: task.id, expectedBlockEpochId: epoch,
+      disposition: 'continue', reason: '尝试看板解除链级阻塞',
+    }, 'authenticated-board-peer', host)).toMatchObject({ ok: false, code: 'condition-unverified' });
+
+    expect(agent.cancelCount).toBe(0);
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)).toMatchObject({ status: 'blocked', blockedEpochId: epoch });
+    expect(service.snapshotSync().chains.get(chain.id)?.status).toBe('blocked');
+  });
+
   it('never clears a newer interruption that arrived during /resume quiescence', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);
