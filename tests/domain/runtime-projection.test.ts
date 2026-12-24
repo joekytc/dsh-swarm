@@ -691,6 +691,18 @@ describe('runtime projection', () => {
     ]);
     expect(runtimeAutoRecoveryDue(transientRead, transientRead.tasks.get('task_v2')!, 5009))
       .toMatchObject({ interruptionId: 'stop-transient-read' });
+    const sessionMissing = project([
+      ...history.slice(0, -1),
+      event(9, 'ch_v2', 'runtime/interrupted', {
+        id: 'stop-session-missing', identity: firstIdentity, target: taskTarget, code: 'activity-unknown',
+        category: 'session-protocol', source: 'host', confidence: 'verified',
+        detail: 'session-missing: creation receipt exists but stored session is absent. Reconcile the stored session binding before continuing.',
+        evidenceRefs: [],
+      }, 'task_v2'),
+    ]);
+    expect(runtimeAutoRecoveryDue(sessionMissing, sessionMissing.tasks.get('task_v2')!, 5009)).toMatchObject({
+      interruptionId: 'stop-session-missing', requestId: 'auto:stop-session-missing',
+    });
   });
 
   it('interrupts a cancelled scheduled retry and cannot leave the task ready to be revived', () => {

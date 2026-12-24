@@ -575,6 +575,9 @@ export class VOrchestrator {
   private static readonly STALL_REWAKE_LIMIT = 3;
   /** stall 再唤醒基础延迟（按 stallCount 倍增：5s/10s/15s），给瞬时故障/采样波动恢复窗口。 */
   private static readonly STALL_REWAKE_DELAY_MS = 5_000;
+  /** 建卡回执不可读时的有界查账次数；查账不计入模型零产出预算。 */
+  private static readonly RECEIPT_RECONCILE_LIMIT = 1;
+  private static readonly RECEIPT_RECONCILE_DELAY_MS = 2_000;
 
   private rewakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
@@ -638,6 +641,18 @@ export class VOrchestrator {
     this.rewakeTimers.set(chainId, timer);
   }
 
+  /** 建卡调用已发出但回执不可读：先做一次有界重读，不消耗模型零产出预算。 */
+  private scheduleReceiptReconcile(chainId: string): void {
+    if (this.rewakeTimers.has(chainId)) return;
+    const timer = setTimeout(() => {
+      this.rewakeTimers.delete(chainId);
+      const orch = this.orchestrations.get(chainId);
+      if (!orch || (orch.receiptReconciles ?? 0) === 0) return;
+      this.wakeV(chainId).catch((err) => console.error('[dsh-swarm][debug] receipt reconcile wake failed chain=' + chainId + ': ' + String(err)));
+    }, VOrchestrator.RECEIPT_RECONCILE_DELAY_MS);
+    this.rewakeTimers.set(chainId, timer);
+  }
+
   /** 清理待触发的 re-wake 定时器（插件 dispose 时调用）。 */
   dispose(): void {
     for (const t of this.rewakeTimers.values()) clearTimeout(t);
@@ -698,6 +713,8 @@ export class VOrchestrator {
     const lastReopen = [...state.events].reverse().find((e) => e.kind === 'chain/reopened' && e.chainId === chainId);
     if (lastReopen && lastReopen.seq > (orch.reopenConsumedSeq ?? -1)) {
       orch.stallCount = 0;
+      orch.receiptReconciles = 0;
+      orch.receiptReconcilePhase = undefined;
       orch.reopenConsumedSeq = lastReopen.seq;
     }
 
@@ -926,17 +943,23 @@ export class VOrchestrator {
           // no parent delivery and produced DT/W3 create-failed loops.
           orch.waitingOn = 'task/completed';
           orch.stallCount = 0;
+          orch.receiptReconciles = 0;
+          orch.receiptReconcilePhase = undefined;
           this.onOrchChange?.();
           return;
         }
         orch.phase = this.advance(orch.phase);
         orch.waitingOn = 'task/completed';
         orch.stallCount = 0;
+        orch.receiptReconciles = 0;
+        orch.receiptReconcilePhase = undefined;
         this.onOrchChange?.();
         continue;
       }
       if (existing && !terminal.includes(existing.status)) {
         orch.stallCount = 0;
+        orch.receiptReconciles = 0;
+        orch.receiptReconcilePhase = undefined;
         this.onOrchChange?.();
         return;
       }
@@ -1166,6 +1189,19 @@ export class VOrchestrator {
           ? toolCallOutcome(sessionEventsOf(agent), new Set(['kanban_create']))
           : { kind: 'unknown' as const };
         const cause = classifyCreateFailure({ hasSession: agent !== null, outcome, turnError: turnAbort });
+        // 建卡调用已发出但回执不可读：卡可能已原子落库。先查账，不把它
+        // 当作模型零产出消耗 stall；有界重读后仍无回执才进入普通失败预算。
+        if (cause.kind === 'receipt-unknown') {
+          const prior = orch.receiptReconcilePhase === orch.phase ? (orch.receiptReconciles ?? 0) : 0;
+          const reconciled = prior + 1;
+          if (reconciled <= VOrchestrator.RECEIPT_RECONCILE_LIMIT) {
+            orch.receiptReconciles = reconciled;
+            orch.receiptReconcilePhase = orch.phase;
+            this.scheduleReceiptReconcile(chainId);
+            this.onOrchChange?.();
+            return;
+          }
+        }
         const committedAction = nextContractAction({ board: committedState, cursor: orch }, chainId);
         const freshParents = resolveTaskParents(
           committedState.tasks.values(), chainId, expect.assignee, expect.mode,
@@ -1187,6 +1223,8 @@ export class VOrchestrator {
           // A parent completion or other phase fact won the race while V was
           // running. The turn did not fail against the current expectation.
           orch.stallCount = 0;
+          orch.receiptReconciles = 0;
+          orch.receiptReconcilePhase = undefined;
           this.onOrchChange?.();
           continue;
         }
@@ -1216,6 +1254,8 @@ export class VOrchestrator {
         return;
       }
       orch.stallCount = 0;
+      orch.receiptReconciles = 0;
+      orch.receiptReconcilePhase = undefined;
       if (created) {
         // 评审阶段（pt/dt）：建卡后不推进 phase（等评审 verdict 分流，pass 才推进）；
         // 普通阶段：建卡后推进 phase（生产上由 task/completed 事件串行唤醒下一阶段）。

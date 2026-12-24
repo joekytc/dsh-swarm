@@ -1231,6 +1231,57 @@ describe('adopted V2 phase creation receipts', () => {
     }
   });
 
+  it('reconciles an unreadable create receipt once before spending a model stall', async () => {
+    vi.useFakeTimers();
+    const fixture = await setup();
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } }];
+    const agents = agentsFor(async () => {}, events);
+    const cursors = new Map<string, ChainOrchestration>();
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', receiptReconciles: 1 });
+      expect(cursors.get(fixture.chain.id)?.stallCount ?? 0).toBe(0);
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      // The bounded re-read finds the card that the atomic commit had already written.
+      await phaseCard(fixture.svc, fixture.chain.id);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(1);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', waitingOn: 'task/completed', stallCount: 0 });
+      expect(agents.create).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('does not let an unreadable receipt loop forever or skip the normal create budget', async () => {
+    vi.useFakeTimers();
+    const fixture = await setup();
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } }];
+    const agents = agentsFor(async () => {}, events);
+    const cursors = new Map<string, ChainOrchestration>();
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', receiptReconciles: 1 });
+      expect(cursors.get(fixture.chain.id)?.stallCount ?? 0).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', receiptReconciles: 1, stallCount: 1 });
+      for (let round = 0; round < 3; round += 1) await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)?.stallCount).toBe(4);
+      expect(fixture.svc.snapshotSync().chains.get(fixture.chain.id)?.status).toBe('blocked');
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
   it('names the missing parent delivery as the cause of the give-up', async () => {
     vi.useFakeTimers();
     const fixture = await setup();
@@ -1322,6 +1373,11 @@ describe('adopted V2 phase creation receipts', () => {
     const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
     try {
       await expect(orchestrator.wakeV(fixture.chain.id)).resolves.toBeUndefined();
+      // A create call whose receipt is unreadable is reconciled once before
+      // it consumes the normal model zero-output budget.
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', receiptReconciles: 1 });
+      expect(cursors.get(fixture.chain.id)?.stallCount ?? 0).toBe(0);
+      await orchestrator.wakeV(fixture.chain.id);
       expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', stallCount: 1 });
       expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(0);
     } finally {

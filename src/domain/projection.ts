@@ -729,7 +729,12 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       if (!ev.taskId) throw new Error('projection: session rotation without taskId');
       const task = state.tasks.get(ev.taskId);
       const payload = ev.payload;
-      if (!task || !isRecord(payload) || ev.author !== 'human'
+      if (!task || !isRecord(payload)) throw new Error('projection: invalid session rotation event');
+      const automaticRotation = ev.author === 'system'
+        && typeof payload['reason'] === 'string' && payload['reason'].startsWith('auto-recovery:')
+        && typeof payload['requestId'] === 'string' && payload['requestId'].startsWith('auto:');
+      if ((ev.author !== 'human' && !automaticRotation)
+        || (automaticRotation && task.status !== 'interrupted')
         || Object.keys(payload).sort().join(',') !== 'fromSessionId,reason,requestId,toSessionId'
         || typeof payload['fromSessionId'] !== 'string' || payload['fromSessionId'] !== task.sessionId
         || typeof payload['toSessionId'] !== 'string' || payload['toSessionId'] !== nextRotatedSessionId(task)

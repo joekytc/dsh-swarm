@@ -684,8 +684,10 @@ export declare class KanbanService {
     /** Record a v2 role session only after the host creation and persistence flush succeed. */
     recordSessionCreated(taskId: string, sessionId: string, actor: Actor, runtimeIdentityInput?: RuntimeIdentity): Promise<void>;
     /**
-     * Human-confirmed rotation of a task to a fresh session incarnation.
+     * Confirmed rotation of a task to a fresh session incarnation.
      *
+     * Human confirmation is the default. Automatic recovery may rotate only
+     * through an explicit auto request after proving the old incarnation is gone.
      * The card identity, parents, phase receipt and delivery relations are
      * untouched: only the session binding advances to the next deterministic
      * incarnation. Old receipts and the old session id stay in the event log.

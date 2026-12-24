@@ -6,6 +6,9 @@ export interface ChainOrchestration {
     sessionId: string | null;
     waitingOn: string | null;
     stallCount?: number;
+    /** Bounded receipt-reconciliation rounds after a create call whose result was unreadable. */
+    receiptReconciles?: number;
+    receiptReconcilePhase?: VPhase;
     /** 已消费的人工恢复事件 seq（chain/reopened）：恢复后重置 stallCount 一次（2026-09-15，防反复清零）。 */
     reopenConsumedSeq?: number;
 }

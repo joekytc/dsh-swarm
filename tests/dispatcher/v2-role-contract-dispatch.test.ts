@@ -195,6 +195,83 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
   return { agents };
 }
 
+type ReminderAgent = {
+  id?: string;
+  followup: ReturnType<typeof vi.fn>;
+  whenIdle: ReturnType<typeof vi.fn>;
+  session: { seq: number; snapshotEvents(fromSeq?: number): unknown[]; header: { id?: string } };
+};
+
+function v2ReminderAgents(
+  captured: string[],
+  onFollowup: (input: {
+    index: number;
+    agent: ReminderAgent;
+    handlers: Map<string, (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>>;
+    events: unknown[];
+  }) => Promise<void> | void,
+) {
+  const sessions = new Map<string, string>();
+  let followupIndex = 0;
+  const makeAgent = async (options: unknown) => {
+    const opts = options as {
+      sessionId?: string;
+      resumeSessionId?: string;
+      meta?: { cwd?: string };
+      setup?: (ctx: unknown, agent: unknown) => Promise<void>;
+    };
+    if (opts.sessionId) sessions.set(opts.sessionId, opts.meta?.cwd ?? '');
+    const pending: Promise<void>[] = [];
+    const events: unknown[] = [];
+    const handlers = new Map<string, (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>>();
+    let agent!: ReminderAgent;
+    const followup = vi.fn((msg: unknown) => {
+      const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
+      captured.push(text);
+      const index = ++followupIndex;
+      pending.push(Promise.resolve().then(async () => {
+        await onFollowup({ index, agent, handlers, events });
+      }));
+    });
+    agent = {
+      id: opts.sessionId ?? opts.resumeSessionId,
+      followup,
+      whenIdle: vi.fn(async () => { await Promise.all(pending); }),
+      session: { ...mockSession(events), header: { id: opts.sessionId ?? opts.resumeSessionId } },
+    };
+    const registered = new Map<string, unknown>();
+    const agentCtx = {
+      get(name: string) {
+        return name === 'agentPresets' ? { mount: async () => {} } : undefined;
+      },
+      tools: {
+        register(definition: { name?: string }) {
+          const name = definition.name ?? '';
+          registered.set(name, definition);
+          return () => registered.delete(name);
+        },
+        get(name: string) { return registered.get(name); },
+        schemas() { return [...registered.keys()].map(name => ({ name })); },
+        guard() { return () => {}; },
+        restrict: () => () => {},
+      },
+      on: (name: string, handler: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) => {
+        handlers.set(name, handler);
+        return () => handlers.delete(name);
+      },
+    };
+    await opts.setup?.(agentCtx, agent);
+    return { agent };
+  };
+  const agents = {
+    create: vi.fn(makeAgent),
+    resume: vi.fn(makeAgent),
+    get: vi.fn((_id: string): ReminderAgent | undefined => undefined),
+  };
+  createdSessions.set(agents as object, sessions);
+  return { agents };
+}
+
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
 
 /** Build a real v2 chain with an approved policy and a P delivery. */
@@ -308,6 +385,79 @@ describe('v2 role contract reaches the real model prompt', () => {
         else expect(stop?.payload.code).toBe('closeout-missing');
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
+
+  it('sends one closeout reminder and converges when the role then completes', async () => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      const captured: string[] = [];
+      const { agents } = v2ReminderAgents(captured, async ({ index, agent, handlers, events }) => {
+        await handlers.get('agent/pre-step')?.({
+          agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+        }, async () => ({ kind: 'enter', messages: [] }));
+        events.push({ type: 'turn/end', seq: events.length + 1, data: { turn: 1, reason: { kind: 'completed' } } });
+        if (index === 2) {
+          await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
+        }
+      });
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(fixture.dt.id, await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id));
+      const state = fixture.service.snapshotSync();
+      expect(captured).toHaveLength(2);
+      expect(captured[1]).toContain('kanban_complete');
+      expect(state.tasks.get(fixture.dt.id)?.status).toBe('done');
+      expect(state.events.some(event => event.taskId === fixture.dt.id && event.kind === 'runtime/interrupted')).toBe(false);
+      expect(state.runtime.attempts.get(JSON.stringify([
+        JSON.stringify(['task', fixture.chainId, fixture.dt.id]), state.runtime.currentByTarget.get(JSON.stringify(['task', fixture.chainId, fixture.dt.id]))!.roundId,
+        state.runtime.currentByTarget.get(JSON.stringify(['task', fixture.chainId, fixture.dt.id]))!.attemptId!,
+        `kbn-${fixture.dt.id}`,
+      ]))?.status).toBe('settled');
+    } finally { await fixture.dispose(); }
+  });
+
+  it('sends only one bounded closeout reminder and then interrupts with closeout-missing', async () => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      const captured: string[] = [];
+      const { agents } = v2ReminderAgents(captured, async ({ agent, handlers, events }) => {
+        await handlers.get('agent/pre-step')?.({
+          agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+        }, async () => ({ kind: 'enter', messages: [] }));
+        events.push({ type: 'turn/end', seq: events.length + 1, data: { turn: 1, reason: { kind: 'completed' } } });
+      });
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      const identity = await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id);
+      await runner.runTask(fixture.dt.id, identity);
+      const state = fixture.service.snapshotSync();
+      expect(captured).toHaveLength(2);
+      expect(captured[1]).toContain('kanban_complete');
+      expect(state.tasks.get(fixture.dt.id)?.status).toBe('interrupted');
+      expect(state.events.findLast(event => event.taskId === fixture.dt.id && event.kind === 'runtime/interrupted')?.payload['code'])
+        .toBe('closeout-missing');
+      expect(agents.create).toHaveBeenCalledTimes(1);
+    } finally { await fixture.dispose(); }
+  });
+
+  it.each(['user', 'error'] as const)('does not send a closeout reminder after %s termination', async cause => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      const captured: string[] = [];
+      const { agents } = v2ReminderAgents(captured, async ({ agent, handlers, events }) => {
+        await handlers.get('agent/pre-step')?.({
+          agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+        }, async () => ({ kind: 'enter', messages: [] }));
+        events.push({ type: 'turn/end', seq: events.length + 1, data: cause === 'user'
+          ? { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }
+          : { turn: 1, reason: { kind: 'error', error: { code: 'AUTH', message: 'unauthorized' } } } });
+      });
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(fixture.dt.id, await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id));
+      expect(captured).toHaveLength(1);
+      expect(captured[0]).not.toContain('尚未调用 kanban_complete');
+    } finally { await fixture.dispose(); }
+  });
 
   it('refuses W2 phase-card admission before the required PT adoption', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v2-w2-unadopted-plan-'));

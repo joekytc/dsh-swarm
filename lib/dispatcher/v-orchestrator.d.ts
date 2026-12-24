@@ -51,6 +51,9 @@ export declare class VOrchestrator {
     private static readonly STALL_REWAKE_LIMIT;
     /** stall 再唤醒基础延迟（按 stallCount 倍增：5s/10s/15s），给瞬时故障/采样波动恢复窗口。 */
     private static readonly STALL_REWAKE_DELAY_MS;
+    /** 建卡回执不可读时的有界查账次数；查账不计入模型零产出预算。 */
+    private static readonly RECEIPT_RECONCILE_LIMIT;
+    private static readonly RECEIPT_RECONCILE_DELAY_MS;
     private rewakeTimers;
     /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
     /** Same-chain requests during a round share the next round's result. */
@@ -62,6 +65,8 @@ export declare class VOrchestrator {
     /** stall 自动再唤醒（≤3 次）。同链 pending 幂等；建卡成功（stallCount=0）后到期的
      *  re-wake 自动作废（回调内按 stallCount 判空跳过）。 */
     private scheduleRewake;
+    /** 建卡调用已发出但回执不可读：先做一次有界重读，不消耗模型零产出预算。 */
+    private scheduleReceiptReconcile;
     /** 清理待触发的 re-wake 定时器（插件 dispose 时调用）。 */
     dispose(): void;
     /** 链级看门狗（Dispatcher，防线①）探针：编排 entry；无 entry 返回 null。 */

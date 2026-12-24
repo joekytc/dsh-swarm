@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { bindRuntimeIdentity, clearRuntimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
+import { bindRuntimeIdentity, clearRuntimeIdentityForAgent, markRuntimeAgentQuiescent } from '../../src/services/runtime-identity-binding.js';
 import { runtimeAttemptKey, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { clearRetainedCardContext, hasRetainedCardFacts, registerRetainedCardContext } from '../../src/dispatcher/retained-card-context.js';
 
@@ -230,6 +230,49 @@ it('retires the retained required context when the Agent rebinds to a new attemp
     expect((await prompt.assemble({ scope: agent })).contexts).toContainEqual({
       name: 'dsh-swarm:retained-card-context', text: 'new retained card facts',
     });
+  } finally {
+    await close();
+  }
+});
+
+it('retires retained facts on quiescence and serves only the rotated attempt after rebind', async () => {
+  const { agent, close } = await setupAgent();
+  try {
+    const old = identity('attempt-before-rotation');
+    bindRuntimeIdentity(agent, old);
+    const prompt = agent.ctx.get('systemPrompt')!;
+    const disposers: Array<ReturnType<typeof vi.fn>> = [];
+    const ctx = agent.ctx as unknown as { on: (event: string, listener: (options: unknown, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>) => () => void };
+    const originalOn = ctx.on.bind(agent.ctx);
+    ctx.on = ((event, listener) => {
+      const dispose = originalOn(event, listener);
+      if (event !== 'llm/stream') return dispose;
+      const wrapped = vi.fn(dispose);
+      disposers.push(wrapped);
+      return wrapped;
+    }) as typeof ctx.on;
+    const input = { role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(old), text: 'old session card facts' };
+    await expect(registerRetainedCardContext(agent, input)).resolves.toBe(true);
+    expect(disposers).toHaveLength(1);
+    expect(disposers[0]).not.toHaveBeenCalled();
+
+    expect(markRuntimeAgentQuiescent(agent, old)).toBe(true);
+    expect((await prompt.assemble({ scope: agent })).contexts)
+      .not.toContainEqual(expect.objectContaining({ name: 'dsh-swarm:retained-card-context' }));
+    expect(disposers[0]).toHaveBeenCalledTimes(1);
+
+    const rotated = { ...old, attemptId: 'attempt-after-rotation', sessionId: 'session-r1' };
+    agent.id = rotated.sessionId;
+    bindRuntimeIdentity(agent, rotated);
+    await expect(registerRetainedCardContext(agent, {
+      role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(rotated), text: 'rotated session card facts',
+    })).resolves.toBe(true);
+    expect((await prompt.assemble({ scope: agent })).contexts).toContainEqual({
+      name: 'dsh-swarm:retained-card-context', text: 'rotated session card facts',
+    });
+    expect(hasRetainedCardFacts(agent, {
+      role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(old), text: 'old session card facts',
+    })).toBe(false);
   } finally {
     await close();
   }

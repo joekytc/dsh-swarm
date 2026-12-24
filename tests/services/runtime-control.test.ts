@@ -1465,4 +1465,86 @@ describe('KanbanService runtime lifecycle', () => {
     expect(service.snapshotSync().tasks.get(task.id)?.sessionId).toBe(task.sessionId);
     expect(service.snapshotSync().events.some(event => event.kind === 'task/session-rotated')).toBe(false);
   });
+
+  it('auto-rotates only a proven absent session and refuses a live or recoverable one', async () => {
+    const { service, task, target, chain } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.interruptRuntime(identity, {
+      id: 'auto-session-gone', identity, target, code: 'activity-unknown',
+      category: 'session-protocol', source: 'host', confidence: 'verified',
+      detail: 'session-missing: creation receipt exists but stored session is absent. Reconcile the stored session binding before continuing.',
+      evidenceRefs: [],
+    });
+    const control = runtimeControlFor(service);
+    const input = {
+      requestId: 'auto:auto-session-gone', taskId: task.id,
+      reason: 'auto-recovery: session-missing from durable storage',
+    };
+    const absent = { stat: async () => undefined };
+    const recoverable = { stat: async () => ({ header: { id: identity.sessionId, cwd: chain.workspaceDir } }) };
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    const live = fakeQuiescenceHost(identity.sessionId);
+
+    expect(await control.rotateSessionFromAutoRecovery(input, live.host, absent))
+      .toMatchObject({ ok: false, code: 'activity-unknown' });
+    expect(await control.rotateSessionFromAutoRecovery(input, host, recoverable))
+      .toMatchObject({ ok: false, code: 'session-recoverable' });
+    expect(service.snapshotSync().tasks.get(task.id)?.sessionId).toBe(task.sessionId);
+    expect(service.snapshotSync().events.some(event => event.kind === 'task/session-rotated')).toBe(false);
+
+    expect(await control.rotateSessionFromAutoRecovery(input, host, absent))
+      .toMatchObject({ ok: true, sessionId: `kbn-${task.id}-r1`, delivery: 'dispatch' });
+    const state = service.snapshotSync();
+    expect(state.tasks.get(task.id)?.sessionId).toBe(`kbn-${task.id}-r1`);
+    expect(state.events.find(event => event.kind === 'task/session-rotated')).toMatchObject({
+      author: 'system',
+      payload: { fromSessionId: task.sessionId, toSessionId: `kbn-${task.id}-r1`, requestId: input.requestId },
+    });
+  });
+
+  it('rejects automatic rotation without an auto request or for a recoverable session', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.interruptRuntime(identity, {
+      id: 'auto-session-gone', identity, target, code: 'activity-unknown',
+      category: 'session-protocol', source: 'host', confidence: 'verified',
+      detail: 'session-missing: creation receipt exists but stored session is absent', evidenceRefs: [],
+    });
+    const control = runtimeControlFor(service);
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    expect(await control.rotateSessionFromAutoRecovery({
+      requestId: 'manual-request', taskId: task.id, reason: 'auto-recovery: session missing',
+    }, host, { stat: async () => undefined })).toMatchObject({ ok: false, code: 'permission-denied' });
+    expect(await control.rotateSessionFromAutoRecovery({
+      requestId: 'auto:auto-session-gone', taskId: task.id, reason: 'manual reason',
+    }, host, { stat: async () => undefined })).toMatchObject({ ok: false, code: 'permission-denied' });
+  });
+
+  it('keeps automatic rotation unavailable for non-session-missing interruptions', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.interruptRuntime(identity, {
+      id: 'other-interruption', identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'temporary infrastructure failure', evidenceRefs: [],
+    });
+    const control = runtimeControlFor(service);
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    expect(await control.rotateSessionFromAutoRecovery({
+      requestId: 'auto:other-interruption', taskId: task.id,
+      reason: 'auto-recovery: session-missing',
+    }, host, { stat: async () => undefined })).toMatchObject({ ok: false, code: 'unavailable' });
+  });
 });

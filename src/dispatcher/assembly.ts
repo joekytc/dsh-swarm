@@ -217,9 +217,41 @@ export function buildDispatcherRuntime(
         } catch { /* the dispatcher log remains the audit fallback */ }
         return 'not-attempted';
       }
-      const result = await runtimeControlFor(kanban).continueFromBoard({
+      const control = runtimeControlFor(kanban);
+      const state = kanban.snapshotSync();
+      const task = state.tasks.get(taskId);
+      const target = { kind: 'task' as const, chainId, taskId };
+      const current = state.runtime.currentByTarget.get(JSON.stringify(['task', chainId, taskId]));
+      const interruption = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
+      if (task && interruption?.code === 'activity-unknown'
+        && interruption.category === 'session-protocol'
+        && interruption.detail.startsWith('session-missing:')) {
+        const sessionPersistence = ctx.get('sessionPersistence') as {
+          stat?: (id: never) => Promise<{ header: { id: string; cwd?: string | null } } | undefined>;
+        } | undefined;
+        if (task.status !== 'interrupted' || !interruption.identity
+          || interruption.identity.sessionId !== task.sessionId) {
+          logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} session-missing does not belong to the current session incarnation`);
+          return 'declined';
+        }
+        if (!sessionPersistence || typeof sessionPersistence.stat !== 'function') {
+          logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} session-missing but session storage is unavailable`);
+          return 'not-attempted';
+        }
+        const rotated = await control.rotateSessionFromAutoRecovery({
+          requestId: `auto:${interruptionId}`,
+          taskId,
+          reason: `auto-recovery: session-missing ${interruption.detail.slice(0, 160)}`,
+        }, { agents: hostAgents, jobs, subagents, ...(terminals ? { terminals } : {}) }, sessionPersistence as never);
+        if (rotated.ok) return;
+        logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} rotation declined: ${rotated.code} ${rotated.detail}`);
+        if (rotated.code !== 'session-recoverable') {
+          return rotated.code === 'activity-unknown' ? 'not-attempted' : 'declined';
+        }
+      }
+      const result = await control.continueFromBoard({
         requestId: `auto:${interruptionId}`,
-        target: { kind: 'task', chainId, taskId },
+        target,
         expectedInterruptionId: interruptionId,
       }, { agents: hostAgents, jobs, subagents, ...(terminals ? { terminals } : {}) });
       if (!result.ok) {

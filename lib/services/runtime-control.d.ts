@@ -97,6 +97,20 @@ export declare class RuntimeControlService {
         taskId: string;
         reason: string;
     }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult>;
+    /**
+     * Automatic recovery of a card whose stored session is proven gone.
+     *
+     * This is deliberately narrower than the board action: only a session-missing
+     * interruption is eligible, the old session must be absent, no live Agent
+     * may own it, and the old attempt must already be settled. Any uncertainty
+     * stays with the board action instead of creating a second incarnation.
+     */
+    rotateSessionFromAutoRecovery(input: {
+        requestId: string;
+        taskId: string;
+        reason: string;
+    }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult>;
+    private rotateSession;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
     /** The retired natural-language role entry is fail-closed; use the scoped /resume command. */

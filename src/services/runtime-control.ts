@@ -351,6 +351,48 @@ export class RuntimeControlService {
     taskId: string;
     reason: string;
   }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult> {
+    return this.rotateSession(input, host, sessionProbe, 'human');
+  }
+
+  /**
+   * Automatic recovery of a card whose stored session is proven gone.
+   *
+   * This is deliberately narrower than the board action: only a session-missing
+   * interruption is eligible, the old session must be absent, no live Agent
+   * may own it, and the old attempt must already be settled. Any uncertainty
+   * stays with the board action instead of creating a second incarnation.
+   */
+  async rotateSessionFromAutoRecovery(input: {
+    requestId: string;
+    taskId: string;
+    reason: string;
+  }, host: RuntimeQuiescenceHost, sessionProbe?: SessionStorageProbe): Promise<RotateSessionResult> {
+    const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
+    const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : '';
+    const reason = typeof input?.reason === 'string' ? input.reason.trim() : '';
+    if (!requestId.startsWith('auto:') || !reason.startsWith('auto-recovery:')) {
+      return { ok: false, code: 'permission-denied', detail: 'automatic session rotation requires an auto request' };
+    }
+    const state = this.kanban.snapshotSync();
+    const task = state.tasks.get(taskId);
+    const chain = task ? state.chains.get(task.chainId) : undefined;
+    if (!task || !chain) return { ok: false, code: 'unavailable', detail: 'session rotation task is unavailable' };
+    const target: RuntimeTarget = { kind: 'task', chainId: task.chainId, taskId: task.id };
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    const interruption = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
+    if (!interruption || interruption.code !== 'activity-unknown'
+      || interruption.category !== 'session-protocol'
+      || !interruption.detail.startsWith('session-missing:')) {
+      return { ok: false, code: 'unavailable', detail: 'automatic session rotation requires a session-missing interruption' };
+    }
+    return this.rotateSession(input, host, sessionProbe, 'system');
+  }
+
+  private async rotateSession(input: {
+    requestId: string;
+    taskId: string;
+    reason: string;
+  }, host: RuntimeQuiescenceHost, sessionProbe: SessionStorageProbe | undefined, actor: 'human' | 'system'): Promise<RotateSessionResult> {
     const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
     const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : '';
     const reason = typeof input?.reason === 'string' ? input.reason.trim() : '';
@@ -440,7 +482,7 @@ export class RuntimeControlService {
     }
     const rotated = rotationPending
       ? task
-      : await this.kanban.rotateTaskSession(taskId, reason, requestId, 'human');
+      : await this.kanban.rotateTaskSession(taskId, reason, requestId, actor);
     const authority = Object.freeze({
       controlId: 'board:' + requestId,
       origin: 'board' as const,

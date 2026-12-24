@@ -890,6 +890,38 @@ export class AgentRunner {
               new Error((runtimeTurnInfo.code ?? 'UNKNOWN') + ': ' + (runtimeTurnInfo.message ?? 'turn error')), evidenceRefs);
             return;
           }
+          if (attempt?.status === 'active' && runtimeTurnInfo?.kind === 'completed') {
+            const reminders = Math.max(0, Math.min(
+              fresh.runtime.adoptedChains.get(task.chainId)?.closeoutReminders ?? 0, 3));
+            for (let index = 0; index < reminders; index++) {
+              logToDispatcherLog(this.configProvider,
+                `[closeout-reminder] task=${taskId} attempt=${attempt.identity.attemptId} index=${index + 1}/${reminders}`);
+              agent.followup({
+                role: 'user',
+                id: randomUUID(),
+                content: [{
+                  type: 'text',
+                  text: '你已结束本轮但尚未调用 kanban_complete 或 kanban_block。请立即按当前卡事实调用 kanban_complete 提交交付，或调用 kanban_block 说明真实阻塞；不要只输出文本。',
+                }],
+                source: { kind: 'user' },
+              });
+              await agent.whenIdle();
+              const afterReminder = await this.kanban.snapshot();
+              const afterTask = afterReminder.tasks.get(taskId);
+              if (afterTask && ['done', 'archived', 'blocked', 'failed'].includes(afterTask.status)) {
+                const afterAttempt = afterReminder.runtime.attempts.get(runtimeAttemptKey(runtimeIdentity));
+                if (afterAttempt && (afterAttempt.status === 'reserved' || afterAttempt.status === 'active')) {
+                  await this.kanban.settleRuntimeAttempt(runtimeIdentity,
+                    afterTask.status === 'done' ? 'success' : afterTask.status === 'blocked' ? 'failure' : 'unknown',
+                    evidenceRefs,
+                    afterTask.status === 'blocked' ? { code: 'task-blocked' } : null);
+                }
+                return;
+              }
+              const afterAttempt = afterReminder.runtime.attempts.get(runtimeAttemptKey(runtimeIdentity));
+              if (!afterAttempt || afterAttempt.status !== 'active') return;
+            }
+          }
           if (attempt && (attempt.status === 'reserved' || attempt.status === 'active')) {
             const isReserved = attempt.status === 'reserved';
             await this.kanban.interruptRuntime(runtimeIdentity, {
