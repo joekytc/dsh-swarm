@@ -3990,3 +3990,78 @@ describe('能力快照缺失（旧链/手工建链）', () => {
   });
 
 });
+
+describe('V2 coordination facts wait without waking the model', () => {
+  it('waits on pt-decision-unavailable with zero model rounds', async () => {
+    const contract = contractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    let orchestrator: VOrchestrator | undefined;
+    try {
+      await adoptV2Runtime(svc, store, chain.id);
+      await appendV2Policy(svc, chain.id, contract);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'P without decision');
+      await persistV2Handoff(svc, store, p.id, 'p', 'P plan without pt_decision', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+      }, 1);
+      const agents = fakeV(svc, chain.id, 'none');
+      const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
+        chainId: chain.id, phase: 'pt', sessionId: null, waitingOn: null, stallCount: 0,
+      }]]);
+      orchestrator = new VOrchestrator(
+        fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient,
+      );
+
+      await orchestrator.wakeV(chain.id);
+
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(agents.followup).not.toHaveBeenCalled();
+      expect(orchMap.get(chain.id)).toMatchObject({
+        phase: 'pt', waitingOn: 'pt-decision-unavailable', stallCount: 0,
+      });
+    } finally {
+      orchestrator?.dispose();
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('waits on pt-decision-conflicts-with-existing-review with zero model rounds', async () => {
+    const contract = contractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    let orchestrator: VOrchestrator | undefined;
+    try {
+      await adoptV2Runtime(svc, store, chain.id);
+      await appendV2Policy(svc, chain.id, contract);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'P without review');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'P plan without review', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'no review required' },
+      }, 1);
+      await seedV2ContextTask(svc, store, chain.id, {
+        title: 'Existing PT review', assignee: 'pt', mode: 'review-plan', parents: [p.id],
+      });
+      const agents = fakeV(svc, chain.id, 'none');
+      const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
+        chainId: chain.id, phase: 'w2', sessionId: null, waitingOn: null, stallCount: 0,
+      }]]);
+      orchestrator = new VOrchestrator(
+        fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient,
+      );
+
+      await orchestrator.wakeV(chain.id);
+
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(agents.followup).not.toHaveBeenCalled();
+      expect(orchMap.get(chain.id)).toMatchObject({
+        phase: 'w2', waitingOn: 'pt-decision-conflicts-with-existing-review', stallCount: 0,
+      });
+    } finally {
+      orchestrator?.dispose();
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

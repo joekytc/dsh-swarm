@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -11,6 +12,10 @@ import { reviewCompletionFixture, v2PDelivery } from '../helpers/contract-review
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { ContractPublicationService, type PublicationWriter, type TrustedGitEvidence } from '../../src/services/contract-publication.js';
+import { EventEmitter } from 'node:events';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
+import { registerKanbanHttp } from '../../src/routes/kanban-http.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -438,5 +443,142 @@ describe('role completion replay', () => {
     expect(finalState.events).toHaveLength(before.events.length);
     expect(finalState.handoffs.get(f.w3.id)).toEqual(stored);
     expect(f.sink.calls.write).toBe(1);
+  });
+});
+
+describe('six-role completion replay symmetry across tool and HTTP', () => {
+  type ReplayCase = {
+    role: 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3';
+    taskId: string;
+    service: KanbanService;
+    handoff: Handoff;
+    dir: string;
+  };
+
+  function stubRoute(service: KanbanService, dir: string) {
+    let handler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
+    const webServer = {
+      register(route: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) {
+        handler = route.handler;
+        return () => {};
+      },
+    };
+    const ctx = {
+      get: (name: string) => name === 'webServer'
+        ? webServer
+        : name === 'connection'
+          ? {
+              operator: { id: 'operator' },
+              browserPeer: { id: 'operator' },
+              admit: () => ({ peer: { id: 'operator' } }),
+            }
+          : undefined,
+      effect: (execute: () => unknown) => { const disposer = execute(); return disposer; },
+    };
+    const configProvider = {
+      getEffective: () => ({
+        storageDir: dir,
+        wikiVault: { baseUrl: '', pagePrefix: '' },
+        ui: { sseHeartbeatSeconds: 20 },
+        reviewEngine: { mode: 'delegate' },
+        prefixRoutes: {},
+      }),
+      mode: 'local',
+      snapshot: () => ({}),
+    };
+    registerKanbanHttp(ctx as never, { service } as never, configProvider as never, {} as never);
+    if (!handler) throw new Error('kanban route was not registered');
+    return handler;
+  }
+
+  async function postComplete(
+    handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+    taskId: string,
+    summary: string,
+    metadata: Record<string, unknown>,
+  ): Promise<{ status: number; body: string }> {
+    const req = new EventEmitter() as unknown as IncomingMessage;
+    (req as { method?: string }).method = 'POST';
+    (req as { url?: string }).url = '/kanban/action';
+    const payload = JSON.stringify({ type: 'complete', taskId, summary, metadata });
+    setTimeout(() => { req.emit('data', Buffer.from(payload)); req.emit('end'); }, 0);
+    let text = '';
+    const res = {
+      statusCode: 0,
+      setHeader() {},
+      end(chunk?: unknown) { text += String(chunk ?? ''); },
+    } as unknown as ServerResponse;
+    await handler(req, res);
+    return { status: res.statusCode, body: text };
+  }
+
+  async function completeViaTool(f: ReplayCase, summary: string, boundTaskId = f.taskId) {
+    const actor = f.role === 'w2' || f.role === 'w3' ? 'w' : f.role;
+    const tool = buildKanbanTools(
+      f.service, () => ({ actor, boundTaskId }), undefined, f.role,
+    ).find(item => item.name === 'kanban_complete')! as unknown as {
+      execute(args: unknown): Promise<unknown>;
+    };
+    return tool.execute({ taskId: f.taskId, summary, metadata: f.handoff.metadata });
+  }
+
+  it.each([
+    ['p', 'p', false],
+    ['pt', 'pt', true],
+    ['w2', 'w', false],
+    ['d', 'd', false],
+    ['dt', 'dt', true],
+    ['w3', 'w', true],
+  ] as const)('%s replays identically through tool and HTTP and refuses a changed request', async (role, _actor, _review) => {
+    let f: ReplayCase;
+    if (role === 'p') {
+      const base = await pFixture({ needed: false });
+      await base.service.completeTask(base.p.id, base.handoff, 'p', { boundTaskId: base.p.id });
+      f = { role, taskId: base.p.id, service: base.service, handoff: base.handoff, dir: base.dir };
+    } else if (role === 'pt') {
+      const base = await ptFixture();
+      await base.service.completeTask(base.pt.id, base.handoff, 'pt', { boundTaskId: base.pt.id });
+      f = { role, taskId: base.pt.id, service: base.service, handoff: base.handoff, dir: base.dir };
+    } else if (role === 'w2') {
+      const base = await w2Fixture();
+      await base.service.completeTask(base.w2.id, base.handoff, 'w', { boundTaskId: base.w2.id });
+      f = { role, taskId: base.w2.id, service: base.service, handoff: base.handoff, dir: base.dir };
+    } else if (role === 'd') {
+      const base = await dFixture();
+      await base.service.completeTask(base.d.id, base.handoff, 'd', { boundTaskId: base.d.id });
+      f = { role, taskId: base.d.id, service: base.service, handoff: base.handoff, dir: base.eventDir };
+    } else if (role === 'dt') {
+      const base = await reviewCompletionFixture();
+      cleanups.push(() => base.dispose());
+      await base.service.completeTask(base.dt.id, base.accepted(), 'dt', { boundTaskId: base.dt.id });
+      f = { role, taskId: base.dt.id, service: base.service, handoff: base.accepted(), dir: base.eventDir };
+    } else {
+      const base = await w3Fixture();
+      await base.service.completeTask(base.w3.id, base.handoff, 'w', { boundTaskId: base.w3.id });
+      const dir = mkdtempSync(join(tmpdir(), 'replay-http-'));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      f = { role, taskId: base.w3.id, service: base.service, handoff: base.handoff, dir };
+    }
+    const before = f.service.snapshotSync();
+    const completedCount = countEvents(before, f.taskId, 'task/completed');
+    expect(completedCount).toBe(1);
+
+    // Tool: identical replay is idempotent; a changed request is refused.
+    await expect(completeViaTool(f, f.handoff.summary)).resolves.toMatchObject({ id: f.taskId });
+    expect(f.service.snapshotSync().events).toHaveLength(before.events.length);
+    await expect(completeViaTool(f, 'changed summary via tool'))
+      .rejects.toThrow(/already completed with a different delivery request/);
+    expect(f.service.snapshotSync().events).toHaveLength(before.events.length);
+
+    // HTTP: identical replay is accepted; a changed request is refused.
+    const handler = stubRoute(f.service, f.dir);
+    const replay = await postComplete(handler, f.taskId, f.handoff.summary, f.handoff.metadata);
+    expect(replay.status).toBe(200);
+    expect(f.service.snapshotSync().events).toHaveLength(before.events.length);
+    const changed = await postComplete(handler, f.taskId, 'changed summary via http', f.handoff.metadata);
+    expect(changed.status).not.toBe(200);
+    expect(changed.body).toContain('already completed with a different delivery request');
+    expect(f.service.snapshotSync().events).toHaveLength(before.events.length);
+    expect(countEvents(f.service.snapshotSync(), f.taskId, 'task/completed')).toBe(1);
   });
 });
