@@ -73,4 +73,61 @@ describe('stage card failure attribution', () => {
     expect(cause.detail).toContain('V 本轮执行异常');
     expect(cause.detail).not.toContain('仅输出文本');
   });
+
+  it.each([
+    {
+      label: '未交付',
+      input: {
+        hasSession: true,
+        outcome: {
+          kind: 'tool-rejected' as const,
+          failures: [{ name: 'kanban_create', detail: 'phase card admission has no expected card for phase d' }],
+        },
+      },
+      kind: 'parent-not-delivered',
+      detail: '父交付未就绪',
+    },
+    {
+      label: '无会话',
+      input: { hasSession: false, outcome: { kind: 'unknown' as const } },
+      kind: 'no-session',
+      detail: '宿主',
+    },
+    {
+      label: '未调用',
+      input: { hasSession: true, outcome: { kind: 'no-tool-call' as const } },
+      kind: 'no-tool-call',
+      detail: '模型本轮未调用建卡工具',
+    },
+    {
+      label: '拒绝',
+      input: {
+        hasSession: true,
+        outcome: { kind: 'tool-rejected' as const, failures: [{ name: 'kanban_create', detail: 'schema mismatch' }] },
+      },
+      kind: 'tool-rejected',
+      detail: '建卡工具被拒绝',
+    },
+    {
+      label: '提交后丢回执',
+      input: { hasSession: true, outcome: { kind: 'unknown' as const } },
+      kind: 'receipt-unknown',
+      detail: '先查账再重试',
+    },
+    {
+      label: '宿主会话错配',
+      input: {
+        hasSession: true,
+        outcome: { kind: 'no-tool-call' as const },
+        turnError: { message: 'orchestration runtime attempt belongs to a different host session' },
+      },
+      kind: 'host-session-mismatch',
+      detail: '宿主会话不一致',
+    },
+  ])('attributes $label to one owner with one detail', ({ input, kind, detail }) => {
+    const cause = classifyCreateFailure(input);
+    expect(cause.kind).toBe(kind);
+    expect(cause.detail).toContain(detail);
+    expect(cause.detail.length).toBeGreaterThan(0);
+  });
 });
