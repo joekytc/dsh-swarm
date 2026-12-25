@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { KanbanProvider } from './services/kanban-provider.js';
 import { Config, type KanbanConfig } from './config.js';
 import { registerMainSessionTools } from './tools/main-session-tools.js';
+import { registerSwarmSlashCommands } from './dispatcher/slash-commands.js';
 import { installRolePresets } from './roles/preset-installer.js';
 import { installLlWikiSkill } from './roles/skill-installer.js';
 import { registerKanbanHttp } from './routes/kanban-http.js';
@@ -82,6 +83,7 @@ export function apply(ctx: Context, config: KanbanConfig) {
   let stopDispatcherWiring = () => {};
   let stopHttpWiring = () => {};
   let stopMainToolsWiring = () => {};
+  let stopSlashCommands = () => {};
   // 接线轮询定时器随插件 fiber 卸载停止：定时器残留会在插件已卸载后继续接线，
   // 把路由/工具注册进宿主，宿主路由表里留下无人认领的条目。
   ctx.effect(() => () => {
@@ -89,6 +91,7 @@ export function apply(ctx: Context, config: KanbanConfig) {
     stopDispatcherWiring();
     stopHttpWiring();
     stopMainToolsWiring();
+    stopSlashCommands();
   }, 'dsh-swarm: wiring timers');
   (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => {
     roleSetupAbort.abort();
@@ -96,6 +99,7 @@ export function apply(ctx: Context, config: KanbanConfig) {
     stopDispatcherWiring();
     stopHttpWiring();
     stopMainToolsWiring();
+    stopSlashCommands();
   });
   // 可选服务接线均延迟到服务可用后：
   // - Web GUI 数据桥（GET /kanban/board + POST /kanban/action + 配置读写 + llm-catalog，仅 webServer 存在时挂载）
@@ -158,6 +162,12 @@ export function apply(ctx: Context, config: KanbanConfig) {
   //   收 ConfigProvider，wiki 客户端与全部配置读点经 getEffective() 调用时热读取。
   stopMainToolsWiring = wireAllAvailable(ctx, ['tools', 'kanban'], () => registerMainSessionTools(ctx, configProvider, { contractArtifactStore }),
     60000, 'main session tools wiring', (m) => logToDispatcherLog(configProvider, m));
+  // - 蜂群斜杠指令：宿主 command 名不含冒号，/swarm-plan 等映射到既有 /plan: 前缀路由
+  stopSlashCommands = wireAllAvailable(ctx, ['commands', 'kanban'], () =>
+    registerSwarmSlashCommands(ctx, () => configProvider.getEffective().prefixRoutes, {
+      configProvider, service: provider.service,
+    }),
+    60000, 'swarm slash commands wiring', (m) => logToDispatcherLog(configProvider, m));
   // - 调度层：事件唤醒 V + 每任务 agent runner + 看门狗（仅 agents 可用时启动）
   // startDispatcher 收 ConfigProvider（模型链/wiki 热生效）。
   stopDispatcherWiring = wireAllAvailable(ctx, ['agents', 'kanban', 'tools'], () => {

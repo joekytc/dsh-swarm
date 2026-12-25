@@ -30,6 +30,21 @@ describe('installRolePresets (swarm)', () => {
     expect(raw).toContain('一句话需求直达交付');
   }, 15000);
 
+  it('swarm preset 把讨论需求实现与中途开发动作归到 kanban_route intent=plan', async () => {
+    const raw = readFileSync(join(packagePresetsDir(), 'swarm', 'agent.cordis.yml'), 'utf8');
+    expect(raw).toContain('讨论需求实现');
+    expect(raw).toContain('对话中途出现实现/改代码/建分支/worktree/提交等开发动作');
+    expect(raw).toContain("kanban_route{intent:'plan'}");
+  });
+
+  it('Windows 角色 preset 挂载 pwsh（与 bash 同一平台条件）', async () => {
+    for (const role of ['kanban-d', 'kanban-dt', 'kanban-p', 'kanban-pt', 'kanban-w']) {
+      const raw = readFileSync(join(packagePresetsDir(), role, 'agent.cordis.yml'), 'utf8');
+      expect(raw, role).toContain("name: '@deepseek-ai/dsh-tool-pwsh'");
+      expect(raw, role).toContain("disabled: !!js process.platform !== 'win32'");
+    }
+  });
+
   it('安装产物的子代理派发深度上限为 1：kanban-d 双工具、kanban-dt 单工具', async () => {
     await installRolePresets({}, { registerWaitMs: 5 });
     // 产物路径来源：安装器路径一目录写目标 = $DSH_HOME/.agent-presets/<presetId>/agent.cordis.yml（userPresetsRoot()）

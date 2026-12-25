@@ -230,14 +230,20 @@ describe('registerPlanningChildToolScope', () => {
       get: (name: string) => name === 'agents' ? { get: () => parent } : name === 'agentPresets' ? { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : 'standard' } : undefined,
     };
     try {
-      expect(root.tools.schemas(child).map(schema => schema.name)).toContain('run_code');
+      // Hosts that still expose the PTC transport must be switched to native for
+      // the restricted child; hosts that dropped PTC (dsh-tools 0.2.2-rc.5+) have
+      // no run_code to leak in the first place.
+      const hostHasPtc = root.tools.schemas(child).some(schema => schema.name === 'run_code');
+      if (hostHasPtc) expect(hostHasPtc).toBe(true);
       registerPlanningChildToolScope(host as never);
       listeners[0]?.({ agent: child });
       expect(root.tools.schemas(child).map(schema => schema.name)).toContain('read');
       expect(root.tools.schemas(child).map(schema => schema.name)).not.toContain('run_code');
-      const result = await root.tools.execute({ callId: 'native-read' as never, name: 'read', arguments: {}, agent: child as never, signal: new AbortController().signal });
-      expect(result.isError).toBeFalsy();
-      expect(root.tools.schemas().map(schema => schema.name)).toContain('run_code');
+      if (hostHasPtc) {
+        const result = await root.tools.execute({ callId: 'native-read' as never, name: 'read', arguments: {}, agent: child as never, signal: new AbortController().signal });
+        expect(result.isError).toBeFalsy();
+      }
+      expect(root.tools.schemas().map(schema => schema.name)).not.toContain('read');
     } finally {
       disposeRead();
       await childScope.dispose();
@@ -1119,6 +1125,17 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       const res = await route.execute({ message: '帮我做个登录页', intent: 'plan' }, EXEC) as { kind: string };
       expect(res.kind).toBe('plan');
       expect((await svc.snapshot()).chains.size).toBe(0); // 零副作用
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('kanban_route 描述把「讨论需求实现」与中途出现的开发动作归到 intent=plan', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'route-description-'));
+    try {
+      const { registry } = setup(dir);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      expect(route.description).toContain('discuss how to implement');
+      expect(route.description).toContain('mid-conversation');
+      expect(route.description).toContain("intent='plan'");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

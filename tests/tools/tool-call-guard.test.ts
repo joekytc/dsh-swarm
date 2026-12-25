@@ -305,6 +305,23 @@ describe('guardToolDefinition', () => {
     expect(executions).toBe(25);
   });
 
+  it('treats pwsh as a host-supplied DSH tool (no protocol-loop budgets on Windows shell)', async () => {
+    let executions = 0;
+    const pwsh = defineTool({
+      name: 'pwsh',
+      description: 'Host-supplied PowerShell tool.',
+      parameters: { command: { type: 'string', required: true } },
+      output: { schema: { type: 'json' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+      async execute(args) { executions += 1; return { command: args.command }; },
+    });
+    const guarded = guardToolDefinition(pwsh);
+    const exec = { agent: { session: { header: { id: 'native-pwsh-session' } } } } as never;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      await expect(guarded.execute({ command: `Get-Content file-${attempt}.ts` }, exec)).resolves.toEqual({ command: `Get-Content file-${attempt}.ts` });
+    }
+    expect(executions).toBe(25);
+  });
+
   it('keeps accepting kanban_heartbeat after 3 identical calls because heartbeat arguments are constant', async () => {
     let limitBlocks = 0;
     let executions = 0;

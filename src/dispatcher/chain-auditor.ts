@@ -111,7 +111,8 @@ function dataField(e: unknown, key: string): unknown {
  *  覆盖 bash 写动词与 JS/Python 文件写 API）。审计侧额外并入语言工具链标记（mvn/go/pip/flutter…）：
  *  这些动词只在链审计里算写能力，不进只读护栏（否则 DT 在 Go/Flutter 项目无法跑测试取证）。 */
 function hasWriteMarker(text: string): boolean {
-  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text) || AUDIT_TOOLCHAIN_RE.test(text);
+  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text) || AUDIT_TOOLCHAIN_RE.test(text)
+    || /\b(?:Set-Content|Add-Content|Out-File|Clear-Content|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|Expand-Archive|Compress-Archive|Export-Csv)\b/i.test(text);
 }
 
 /** 判定单个工具调用是否构成写证据（行为判定 + 只读排除）。
@@ -132,7 +133,7 @@ function handleCallEvidence(
     for (const sub of subs) {
       if (DIRECT_WRITE_TOOLS.has(sub.name)) {
         collectWorkspacePaths(sub.arguments, root, paths);
-      } else if (sub.name === 'bash') {
+      } else if (sub.name === 'bash' || sub.name === 'pwsh') {
         const cmd = String(sub.arguments?.command ?? '');
         if (hasWriteMarker(cmd) && cmd.includes(root)) paths.add(cmd);
       } else if (sub.name === 'run_code') {
@@ -148,7 +149,7 @@ function handleCallEvidence(
     if (hasWriteMarker(code) && code.includes(root)) paths.add(code);
     return;
   }
-  if (name === 'bash') {
+  if (name === 'bash' || name === 'pwsh') {
     const cmd = String(args?.command ?? '');
     if (hasWriteMarker(cmd) && cmd.includes(root)) paths.add(cmd);
     return;

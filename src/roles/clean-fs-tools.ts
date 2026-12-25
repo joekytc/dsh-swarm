@@ -32,8 +32,8 @@ import type { Context } from '@deepseek-ai/cordis';
 /** 需剥离的带毒参数（dsh-sandbox escalation 配对参数；写死避免依赖宿主内部导出）。 */
 export const ESCALATION_PARAM_KEYS = ['sandbox_permissions', 'justification'] as const;
 
-/** 需去毒的宿主工具名单：write/edit（dsh-tool-fs）+ bash（dsh-tool-bash，schema 同样带毒）。 */
-const CLEAN_FS_TOOL_NAMES = ['write', 'edit', 'bash'] as const;
+/** 需去毒的宿主工具名单：write/edit（dsh-tool-fs）+ bash/pwsh（schema 同样带毒）。 */
+const CLEAN_FS_TOOL_NAMES = ['write', 'edit', 'bash', 'pwsh'] as const;
 
 /** 本模块 shadow 的品牌标记（幂等判定：setup 重入/live 修复重跑 setup 时识别已挂 shadow）。
  *  Symbol.for 跨模块实例一致；对象展开会复制自有可枚举 symbol 属性，标记随干净版定义存活。 */

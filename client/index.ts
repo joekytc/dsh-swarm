@@ -17,6 +17,7 @@ import { ConfigSection } from './ConfigSection.js';
 import { CompletionReceipt, createConnectionScopedCompletionReceipt } from './CompletionReceipt.js';
 import { SWARM_CONFIG_NS } from './config-store.js';
 import { setSessionsService, setSessionNavigator } from './session-bridge.js';
+import { registerSwarmSlashHints } from './slash-hints.js';
 import css from './kanban.css';
 import configCss from './config.css';
 
@@ -34,6 +35,7 @@ export function apply(ctx: Context): (() => void) | void {
   // cast：@deepseek-ai/dsh-session（服务端包）也 merge 了 cordis Context.sessions: SessionStore，
   // 类型面被其覆盖；浏览器半运行时注入的实为 dsh-api-session-controller 的 ISessions。
   setSessionsService(ctx.sessions as unknown as ISessions);
+  const disposeSlashHints = registerSwarmSlashHints(ctx as never);
   // 会话跳转导航：0.2.0+ 宿主提供 uiWorkspace（视图所有者），但注册晚于 client apply——
   // 只传惰性 getter（点击时解析+try/catch 降级），apply 期绝不触碰属性，防 cordis 未就绪 throw 炸掉入口注册。
   setSessionNavigator(() => (ctx as { uiWorkspace?: { openSession(target: string): void } }).uiWorkspace ?? null);
@@ -82,5 +84,5 @@ export function apply(ctx: Context): (() => void) | void {
       ReceiptView as never,
     ),
   );
-  return () => { scope?.dispose(); if (style) style.remove(); if (configStyle) configStyle.remove(); setSessionsService(null); setSessionNavigator(null); };
+  return () => { scope?.dispose(); disposeSlashHints(); if (style) style.remove(); if (configStyle) configStyle.remove(); setSessionsService(null); setSessionNavigator(null); };
 }

@@ -30,6 +30,7 @@ import { resolveOrCreateWorkspace } from '../dispatcher/workspace-attach.js';
 import { planningRepoSlugs, resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
 import { activeSessionPresetOf, sessionPresetOf } from '../dispatcher/session-preset.js';
+import { onMainSessionActivated } from './main-session-activation.js';
 import { checklistIdentityOf, checklistMatchesRequest, parseChecklistJson, formatChecklistBody, resolveChecklistBaseBranch, unresolvedPrdErrors, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { requestPlanningStart, inspectPlanningStart, planningDraftSnapshot } from '../services/planning-start-confirmation.js';
 import { replaceTemporaryChecklist, withPlanningChecklistWrite } from '../services/planning-checklist-io.js';
@@ -882,7 +883,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const { plan, openspec, learning, send } = configProvider.getEffective().prefixRoutes;
   registry.register(defineTool({
     name: 'kanban_route',
-    description: `Route hub for dsh-swarm kanban workflow (NOT the built-in /plan plan mode). Two trigger forms. (1) PREFIX form — MUST be called when the human message starts with ${plan}, ${openspec}, ${learning}, or ${send}; omit intent. (2) INTENT form (swarm preset sessions) — MUST be called with intent when the human expresses: a hands-on development requirement → intent='plan'; a complete saved draft ready for its single human checklist-and-start confirmation → intent='openspec'; distill/retrospect lessons from a chain → intent='learning' (message = chainId or title words, may be empty = latest chain); deliver a chain report to the WeCom group, or free-form delivery of user-intent content → intent='send' (block notice: prefix message with 'blocked '). When intent is set, message = the user's raw words (no prefix). Ambiguous intent → do NOT call, ask the user instead. Semantics: ${plan} = zero side-effect + start grill-me (+ auto KB memory index); ${openspec} = present checklist-and-start confirmation for a saved draft, then create its chain only after approval; ${learning} = distill experience from a chain (evidence pack + planning_learning_save); ${send} = manually deliver a chain report to the WeCom group (bare = latest completed chain; '${send} blocked [chainId]' = resend block notice; bypasses imDelivery.enabled; the message body is composed by system code — never compose or repeat it, only relay the delivery status; any other non-empty message = free-form delivery: compose a fact-grounded body per the returned guidance and call sms_send (append ' -s' to the message or mention 私聊 for private chat)).`,
+    description: `Route hub for dsh-swarm kanban workflow (NOT the built-in /plan plan mode). Two trigger forms. (1) PREFIX form — MUST be called when the human message starts with ${plan}, ${openspec}, ${learning}, or ${send}; omit intent. (2) INTENT form (swarm preset sessions) — MUST be called with intent when the human expresses: a hands-on development requirement, or asks to discuss how to implement one (including mid-conversation requests to change code, create a branch/worktree or commit) → intent='plan'; a complete saved draft ready for its single human checklist-and-start confirmation → intent='openspec'; distill/retrospect lessons from a chain → intent='learning' (message = chainId or title words, may be empty = latest chain); deliver a chain report to the WeCom group, or free-form delivery of user-intent content → intent='send' (block notice: prefix message with 'blocked '). When intent is set, message = the user's raw words (no prefix). Ambiguous intent → do NOT call, ask the user instead. Semantics: ${plan} = zero side-effect + start grill-me (+ auto KB memory index); ${openspec} = present checklist-and-start confirmation for a saved draft, then create its chain only after approval; ${learning} = distill experience from a chain (evidence pack + planning_learning_save); ${send} = manually deliver a chain report to the WeCom group (bare = latest completed chain; '${send} blocked [chainId]' = resend block notice; bypasses imDelivery.enabled; the message body is composed by system code — never compose or repeat it, only relay the delivery status; any other non-empty message = free-form delivery: compose a fact-grounded body per the returned guidance and call sms_send (append ' -s' to the message or mention 私聊 for private chat)).`,
     parameters: { message: { type: 'string', required: true }, intent: { type: 'string', description: "swarm preset sessions: 'plan' | 'openspec' | 'learning' | 'send' — model-judged intent; omit for prefix-triggered calls" },
       restoreRef: { type: 'string', description: 'Exact saved KB pagePath, same-origin #/page link to a current-repository checklist, or temporary checklist reference; openspec only' } },
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
@@ -1428,8 +1429,18 @@ export function registerPlanningChildToolScope(ctx: Context): void {
     // PTC executes arbitrary programs, so a restricted child must use native tool
     // dispatch rather than exposing the run_code transport around its guard.
     if (tools.schemas(childScope).some((schema) => schema.name === 'run_code')) {
-      if (typeof tools.presentAs !== 'function' || typeof tools.presentAs('native') !== 'function') {
+      // Host API drift: dsh-tools 0.2.2-rc.5 dropped `presentAs`; keep the
+      // capability probe fail-closed for hosts that still expose run_code.
+      const presentAs = (tools as unknown as { presentAs?: (mode: 'native') => unknown }).presentAs;
+      if (typeof presentAs !== 'function') {
         throw new Error('planning child native tool presentation unavailable');
+      }
+      const disposePresentation = presentAs.call(tools, 'native');
+      if (typeof disposePresentation !== 'function') {
+        throw new Error('planning child native tool presentation unavailable');
+      }
+      if (typeof (childCtx as { effect?: unknown }).effect === 'function') {
+        (childCtx as { effect(run: () => () => void): unknown }).effect(() => disposePresentation as () => void);
       }
     }
     return undefined;
@@ -1492,11 +1503,15 @@ function registerMainToolScopes(
   // Recompose publishes tools/change before select commits agent-preset/selected.
   // Read the composed scope again; the immutable creation header can be stale.
   ctx.on('tools/change', synchronize);
+  const stopActivation = onMainSessionActivated((agent) => {
+    reconcile(agent);
+  });
   // The optional preset registry owns this event, outside our declared peer type surface.
   (ctx as unknown as { on(event: 'agent-preset/selected', listener: (sessionId: string, preset: string) => void): () => void })
     .on('agent-preset/selected', synchronize);
   ctx.effect(() => () => {
     stopped = true;
+    stopActivation();
     liveAgents.clear();
     for (const agent of registrations.keys()) clear(agent);
   });
