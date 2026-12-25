@@ -192,6 +192,19 @@ describe('ChainAuditor (D23 链完成验收核对)', () => {
     expect(evidence[0].paths[0]).toContain(writeCmd);
   });
 
+  it('direct pwsh with write marker + workspaces path → evidence; read-only pwsh → NO evidence', async () => {
+    const writeCmd = 'Set-Content -Path ' + join(wsRoot, chainId, 'a.ts') + ' -Value x';
+    const readCmd = 'Get-Content ' + join(wsRoot, chainId, 'plan.md') + ' -Raw';
+    const agents = [
+      { id: 's1', session: { events: [{ type: 'tool/call', data: { callId: 'p1', name: 'pwsh', arguments: { command: writeCmd } } }] } },
+      { id: 's2', session: { events: [{ type: 'tool/call', data: { callId: 'p2', name: 'pwsh', arguments: { command: readCmd } } }] } },
+    ];
+    const auditor = new ChainAuditor({ kanban: svc, workspacesRoot: wsRoot, listLiveAgents: () => agents as never });
+    const evidence = await auditor.check(chainId);
+    expect(evidence.length).toBe(1);
+    expect(evidence[0].paths[0]).toContain(writeCmd);
+  });
+
   // R5：语言工具链动词只服务链审计的越权写识别（不进只读护栏）
   it('audit toolchain marker: bash `go test` referencing workspaces → evidence; 非工具链只读命令仍不产生证据', async () => {
     const toolchainCmd = 'cd ' + wsRoot + ' && go test ./...';

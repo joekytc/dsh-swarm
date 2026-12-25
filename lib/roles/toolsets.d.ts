@@ -74,12 +74,12 @@ export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, op
 export declare function registerDtTaskChain(taskId: string, chainId: string, repoRoots?: readonly string[]): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
 /** Planning child native read-only tools; this list excludes every workflow/write surface. */
-export declare const PLANNING_CHILD_BASE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch"];
+export declare const PLANNING_CHILD_BASE_TOOLS: readonly ["bash", "pwsh", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch"];
 /** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
 export declare const PLANNING_CHILD_MCP_TOOLS: readonly ["mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects"];
 /** Huashu CDP read-only tools. Tabs actions are constrained by the planning-child guard. */
 export declare const PLANNING_CHILD_CDP_TOOLS: readonly ["mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
-export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "pwsh", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
 export interface PlanningChildGuardDeps {
     readPreset?(agent: unknown): string;
     readParentPreset?(agent: unknown): string;

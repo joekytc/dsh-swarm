@@ -94,7 +94,7 @@ const DEFAULT_TOOL_LIMIT_POLICY: ToolLimitPolicy = {
   maxCallsPerTool: MAX_CALLS_PER_TOOL,
 };
 
-const DSH_NATIVE_TOOL_RE = /^(?:read|write|edit|bash|glob|grep|ls|find|todo_write|working_directory|create_worktree|job_list|job_output|job_kill|subagent|subagent_fork|list_agents)$/;
+const DSH_NATIVE_TOOL_RE = /^(?:read|write|edit|bash|pwsh|glob|grep|ls|find|todo_write|working_directory|create_worktree|job_list|job_output|job_kill|subagent|subagent_fork|list_agents)$/;
 
 /** Host-supplied tools are governed by DSH harness, not by dsh-swarm's protocol-loop guard. */
 function isDshNativeTool(toolName: string): boolean {

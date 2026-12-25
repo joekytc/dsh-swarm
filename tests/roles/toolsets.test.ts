@@ -1266,10 +1266,55 @@ describe('installRoleTools registry 解析防御（直取 .tools / ctx.get 回�
 
 // ── 蜂群模式（swarm-mode-design §7）：buildSwarmSessionGuard 硬闸 ──
 import { buildSwarmSessionGuard, buildPlanningChildGuard, isPlanningResearchChild } from '../../src/roles/toolsets.js';
+import { activateMainSessionAgent } from '../../src/tools/main-session-activation.js';
 
 describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
   const swarm = (name: string, args: Record<string, unknown>) => ({ name, arguments: args, agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } });
   const other = (name: string, args: Record<string, unknown>) => ({ name, arguments: args, agent: { session: { header: { agentPreset: 'kanban-d', cwd: '/ws/repo' } } } });
+
+  it('swarm 会话：Windows pwsh 写文件/改仓库/变更 git 全部拦下，只读查询放行', () => {
+    const g = buildSwarmSessionGuard();
+    const writes = [
+      "Set-Content -Path a.ts -Value x",
+      "Set-Content -Path 'C:\\ws\\repo\\a.ts' -Value x",
+      "Remove-Item -Recurse -Force a.ts",
+      "@'\nopen('a.ts','w').write('x')\n'@ | & python -X utf8 -",
+      "& 'C:\\tools\\python.exe' -c \"open('a.ts','w').write('x')\"",
+      "& 'C:\\tools\\go\\gofmt.exe' -w a.go",
+      "1..3 | ForEach-Object { Set-Content -Path \"a$_.ts\" -Value x }",
+      "[System.IO.File]::WriteAllText('a.ts', 'x')",
+      "& { Remove-Item a.ts }",
+      "echo hi > a.ts",
+      "git push",
+      "git commit -m x",
+      "git worktree add /tmp/outside main",
+    ];
+    for (const command of writes) {
+      expect(g(swarm('pwsh', { command })), command).toBeTruthy();
+    }
+    const reads = [
+      "Get-Content a.ts -Raw",
+      "Get-ChildItem -Path 'C:\\ws\\repo' -Directory",
+      "git -C /ws/repo status",
+      "Set-Location /ws/repo; git log --oneline -5",
+      "Write-Host 'hi'; Get-Content a.ts",
+      "git worktree add /ws/repo/.worktrees/w -b feat/x main",
+    ];
+    for (const command of reads) {
+      expect(g(swarm('pwsh', { command })), command).toBeUndefined();
+    }
+  });
+
+  it('swarm 会话：pwsh 写目标拒绝文案给出合法出路', () => {
+    const g = buildSwarmSessionGuard();
+    expect(g(swarm('pwsh', { command: 'Set-Content -Path a.ts -Value x' }))).toContain('只读查询');
+  });
+
+  it('只读会话护栏同样覆盖 pwsh（DT / 独立评审走同一判定源）', () => {
+    const dt = buildDTWriteGuard('/ws/repo', 'ch_1');
+    const exec = { name: 'pwsh', arguments: { command: 'Set-Content -Path /ws/repo/a.ts -Value x' }, agent: { session: { header: { agentPreset: 'kanban-dt', cwd: '/ws/repo' } } } };
+    expect(dt(exec as never)).toContain('write-to-repo-source-denied');
+  });
 
   it('swarm 会话：只读 find 的 .git 路径文本与只读 python3 -c 放行，真实写仍拦', () => {
     const g = buildSwarmSessionGuard();
@@ -1347,6 +1392,14 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
     expect(g(other('write', { file_path: '/ws/repo/a.ts', content: 'x' }))).toBeUndefined();
     expect(g(other('bash', { command: 'git push' }))).toBeUndefined();
     expect(g({ name: 'bash', arguments: { command: 'git push' } })).toBeUndefined();
+  });
+
+  it('经斜杠指令激活的普通会话仍受领队只读护栏约束', () => {
+    const g = buildSwarmSessionGuard({ readPreset: () => 'standard' });
+    const agent = { session: { header: { agentPreset: 'standard', cwd: '/ws/repo' } } };
+    expect(g({ name: 'pwsh', arguments: { command: 'Set-Content -Path a.ts -Value x' }, agent })).toBeUndefined();
+    activateMainSessionAgent(agent);
+    expect(g({ name: 'pwsh', arguments: { command: 'Set-Content -Path a.ts -Value x' }, agent })).toContain('write-to-repo-source-denied');
   });
 
   // 2026-09-17 实测：dsh web「蜂群模式」标签会话 header 落宿主默认 'ptc'，实际运行 swarm。

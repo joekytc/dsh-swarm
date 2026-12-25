@@ -1,5 +1,6 @@
 import type { Actor } from '../domain/permissions.js';
 import { activeSessionPresetOf, type PresetCtxLike } from '../dispatcher/session-preset.js';
+import { isMainSessionActivated } from './main-session-activation.js';
 
 /** Narrow ToolRunContext surface; task binding belongs to the factory closure. */
 export interface ToolExecContext { agent?: unknown; signal?: AbortSignal; callId?: string }
@@ -14,7 +15,7 @@ export function resolveCaller(exec: ToolExecContext, boundTaskId?: string, ctx?:
   }
   const preset = activeSessionPresetOf(ctx ?? agent.ctx as PresetCtxLike | undefined, agent);
   let actor: Actor;
-  if (preset === 'swarm' || preset === 'ptc') {
+  if (preset === 'swarm' || preset === 'ptc' || isMainSessionActivated(agent)) {
     const { origin, delegationDepth } = agent.session.header;
     if (origin === 'subagent' || (delegationDepth !== undefined && delegationDepth !== 0)) {
       throw new Error('permission denied: main-session authority requires a top-level session');

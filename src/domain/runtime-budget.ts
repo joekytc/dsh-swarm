@@ -31,7 +31,7 @@ const RUNTIME_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 const HOST_OWNED_TOOLS: ReadonlySet<string> = new Set([
-  'read', 'write', 'edit', 'bash', 'glob', 'grep', 'ls', 'find', 'todo_write', 'working_directory',
+  'read', 'write', 'edit', 'bash', 'pwsh', 'glob', 'grep', 'ls', 'find', 'todo_write', 'working_directory',
   'create_worktree', 'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
 ]);
 

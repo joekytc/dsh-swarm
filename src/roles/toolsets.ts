@@ -19,12 +19,14 @@ import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { roleForTask } from '../dispatcher/contract-view.js';
 import { wPublicationPhase } from '../domain/review-target.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
+import { isMainSessionActivated } from '../tools/main-session-activation.js';
 import { CODE_FILE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { resolveDtReviewRepoRoots } from '../domain/dt-recheck.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 import { evaluateInlineScript, evaluateShellCommand, type ShellGuardVerdict } from '../domain/command-effect.js';
+import { evaluatePowerShellCommand } from '../domain/powershell-effect.js';
 import { brandScopedTool, registerScopedToolIdempotent } from './scoped-tool-registration.js';
 export { isRoleComposed };
 import { resolveApprovedRepoBindings } from '../domain/contract-policy.js';
@@ -83,9 +85,22 @@ type GuardExecution = { name?: string; arguments?: unknown; agent?: unknown };
 function executionCwd(execution: GuardExecution, fallback: string): string {
   const session = extractSessionHeader(execution.agent)?.cwd || fallback;
   const args = execution.arguments as { workdir?: unknown } | undefined;
-  // Only bash accepts a workdir override. Direct filesystem tools use the session directory.
-  if (execution.name !== 'bash' || typeof args?.workdir !== 'string' || !args.workdir) return session;
+  // Shell tools accept a workdir override. Direct filesystem tools use the session directory.
+  if ((execution.name !== 'bash' && execution.name !== 'pwsh') || typeof args?.workdir !== 'string' || !args.workdir) return session;
   return resolve(session, args.workdir);
+}
+
+const SHELL_TOOL_NAMES = new Set(['bash', 'pwsh']);
+
+/** One evaluator selection for every shell surface: bash → POSIX reader, pwsh → PowerShell reader. */
+function evaluateShellTool(
+  name: string,
+  args: Record<string, unknown>,
+  policy: Parameters<typeof evaluateShellCommand>[1],
+): ShellGuardVerdict {
+  if (name === 'pwsh') return evaluatePowerShellCommand(String(args.command ?? ''), policy);
+  if (name === 'bash') return evaluateShellCommand(String(args.command ?? ''), policy);
+  return evaluateInlineScript(String(args.code ?? ''), policy);
 }
 
 function isProtectedWriteTarget(target: string, repoRoots: readonly string[], cwd: string): boolean {
@@ -115,10 +130,10 @@ function shellGuardVerdictMessage(verdict: ShellGuardVerdict, gitMessage: string
   if (verdict.kind === 'git-output') return gitMessage === GIT_READ_DENY ? GIT_OUTPUT_DENY : gitMessage;
   if (verdict.kind === 'git') return gitMessage;
   if (verdict.kind === 'write-unknown' || verdict.kind === 'opaque') {
-    return 'write-to-repo-source-denied: 无法确认该命令的写入目标（只读角色不得修改交付仓库或代码文件）';
+    return 'write-to-repo-source-denied: 无法确认该命令的写入目标（只读角色不得修改交付仓库或代码文件）；请改用只读查询，需要改动时走工作流或请用户授权';
   }
   const detail = verdict.detail ? `（${verdict.detail}）` : '';
-  return `write-to-repo-source-denied: 写目标属于交付仓库或代码文件，只读角色不得修改${detail}`;
+  return `write-to-repo-source-denied: 写目标属于交付仓库或代码文件，只读角色不得修改${detail}；请改用只读查询，需要改动时走工作流或请用户授权`;
 }
 
 /** Reviewers share shell and direct-tool path policy. KB exceptions are per target. */
@@ -143,9 +158,8 @@ export function buildReadOnlyWriteGuard(
     const name = String(execution.name ?? '');
     const args = (execution.arguments ?? {}) as Record<string, unknown>;
     const cwd = executionCwd(execution, primaryRoot);
-    if (name === 'bash' || name === 'run_code') {
-      const evaluate = name === 'bash' ? evaluateShellCommand : evaluateInlineScript;
-      const verdict = evaluate(String((name === 'bash' ? args.command : args.code) ?? ''), {
+    if (SHELL_TOOL_NAMES.has(name) || name === 'run_code') {
+      const verdict = evaluateShellTool(name, args, {
         cwd, repoRoot: primaryRoot, repoRoots, writeScope, canWriteTarget,
         git: 'read-only', reviewOnly: true, interpreterInlineIsWrite: writeScope === 'strict',
       });
@@ -192,9 +206,8 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: GuardExe
       if (targets.length && targets.every(target => isPlanTarget(target, cwd))) return undefined;
       return 'plan-guard: P 角色只允许写 openspec/changes/<change>/ 下的文件，请核对所有目标路径。';
     }
-    if (name === 'bash' || name === 'run_code') {
-      const evaluate = name === 'bash' ? evaluateShellCommand : evaluateInlineScript;
-      const verdict = evaluate(String((name === 'bash' ? a.command : a.code) ?? ''), {
+    if (SHELL_TOOL_NAMES.has(name) || name === 'run_code') {
+      const verdict = evaluateShellTool(name, a, {
         cwd, repoRoot: wsRoot, writeScope: 'strict', git: 'read-only', reviewOnly: true,
         planWorktreeAdd: true, allowStderrLogAppend: true, canWriteTarget: isPlanTarget,
       });
@@ -501,15 +514,15 @@ export function isRoleDialogueTool(name: string): boolean { return ROLE_DIALOGUE
 // office 三工具须先 skill{name:'office'} 激活（activationSkills 默认含 office/office-docx/office-xlsx/office-pptx）；
 // pdf 仅 office_render（office_convert 的 input 枚举不含 pdf）。w 不放 skill/office（发布角色无 office 资产面）。
 const ROLE_EXPECTED_TOOLS: Record<Exclude<Role, 'v'>, readonly string[]> = {
-  d: ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
+  d: ['read', 'write', 'edit', 'bash', 'pwsh', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
     'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents', 'wiki_read', 'wiki_search',
     'skill', 'office_render', 'office_convert', 'office_recalculate', 'ask_user_question'],
-  p: ['read', 'glob', 'grep', 'bash', 'write', 'wiki_read', 'wiki_search',
+  p: ['read', 'glob', 'grep', 'bash', 'pwsh', 'write', 'wiki_read', 'wiki_search',
     'skill', 'office_render', 'office_convert', 'office_recalculate'],
   w: ['read', 'wiki_read', 'wiki_search'],
-  pt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search',
+  pt: ['read', 'glob', 'grep', 'bash', 'pwsh', 'wiki_read', 'wiki_search',
     'skill', 'office_render', 'office_convert', 'office_recalculate'],
-  dt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search', 'ocr_review',
+  dt: ['read', 'glob', 'grep', 'bash', 'pwsh', 'wiki_read', 'wiki_search', 'ocr_review',
     'skill', 'office_render', 'office_convert', 'office_recalculate'],
 };
 
@@ -764,7 +777,7 @@ function extractSessionHeader(agent: unknown): { id?: string; cwd?: string; pare
 }
 
 /** Planning child native read-only tools; this list excludes every workflow/write surface. */
-export const PLANNING_CHILD_BASE_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch'] as const;
+export const PLANNING_CHILD_BASE_TOOLS = ['bash', 'pwsh', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch'] as const;
 
 /** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
 export const PLANNING_CHILD_MCP_TOOLS = [
@@ -880,20 +893,20 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
   const readPreset = deps.readPreset ?? headerPresetOf;
   return (execution) => {
     const header = extractSessionHeader(execution?.agent);
-    if (!header || readPreset(execution?.agent) !== 'swarm') return undefined;
+    if (!header || (readPreset(execution?.agent) !== 'swarm' && !isMainSessionActivated(execution?.agent))) return undefined;
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
-    if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+    if (SHELL_TOOL_NAMES.has(name) || name === 'run_code' || name === 'write' || name === 'edit') {
       // 扩权参数教学拦截：swarm 直聊会话是 danger-full-access 天花板（无更宽可升），
       // 模型带参会被宿主 approveEscalation 拒（2026-09-02 P 会话 30 连败同根；swarm 会话
       // 宿主直建、无 agent-runner setup 钩子装不了剥参 shadow，guard 拦截是唯一硬面）。
       if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
         return 'swarm-guard: 本会话为只读蜂群会话——不要传 sandbox_permissions/justification 扩权参数（天花板会话无可升级权限，带参必被宿主拒绝）；去掉该参数后重试';
       }
-      if (name === 'bash' || name === 'run_code') {
-        const cmd = String((args as Record<string, unknown>)[name === 'bash' ? 'command' : 'code'] ?? '');
+      if (SHELL_TOOL_NAMES.has(name) || name === 'run_code') {
+        const cmd = String((args as Record<string, unknown>)[name === 'run_code' ? 'code' : 'command'] ?? '');
         if (cmd) {
-          const verdict = (name === 'bash' ? evaluateShellCommand : evaluateInlineScript)(cmd, {
+          const verdict = evaluateShellTool(name, args as Record<string, unknown>, {
             cwd: executionCwd(execution, header.cwd || '/'),
             repoRoot: header.cwd || '/',
             writeScope: 'repo-code',
@@ -989,7 +1002,7 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
         return 'standalone-dt: 独立评审模式不使用看板工具';
       }
       if (DIRECT_WRITE_TOOLS.has(name)) return 'standalone-dt: 独立评审只读，禁止直接写入或编辑文件';
-      if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+      if (SHELL_TOOL_NAMES.has(name) || name === 'run_code' || name === 'write' || name === 'edit') {
         const args = execution?.arguments ?? {};
         // 扩权参数教学拦截：独立评审只读无扩权场景，宿主 bash/write/edit schema 仍广播
         // sandbox_permissions/justification（组合层行为，会话层改不掉），模型重试惯性带参
@@ -997,10 +1010,10 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
         if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
           return 'standalone-dt: 独立评审为只读会话——不要传 sandbox_permissions/justification 扩权参数（会触发宿主沙箱校验错误）；去掉该参数后重试';
         }
-        if (name === 'bash' || name === 'run_code') {
-          const cmd = String((args as Record<string, unknown>)[name === 'bash' ? 'command' : 'code'] ?? '');
+        if (SHELL_TOOL_NAMES.has(name) || name === 'run_code') {
+          const cmd = String((args as Record<string, unknown>)[name === 'run_code' ? 'code' : 'command'] ?? '');
           if (cmd) {
-            const verdict = (name === 'bash' ? evaluateShellCommand : evaluateInlineScript)(cmd, {
+            const verdict = evaluateShellTool(name, args as Record<string, unknown>, {
               cwd: executionCwd(execution, header.cwd || '/'),
               repoRoot: header.cwd || '/',
               writeScope: 'strict',
