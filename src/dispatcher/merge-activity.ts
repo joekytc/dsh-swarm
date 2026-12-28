@@ -1,6 +1,6 @@
 // src/dispatcher/merge-activity.ts
 // 工作区活动只读判定：判断交付工作区当前是否仍被宿主会话使用。
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { canonical } from './merge-git.js';
 import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 
@@ -49,7 +49,8 @@ export function buildWorktreeIdleVerifier(
 function isPathWithin(root: string, candidate: string): boolean {
   for (const candidatePath of pathVariants(candidate)) {
     for (const rootPath of pathVariants(root)) {
-      if (candidatePath === rootPath || candidatePath.startsWith(rootPath + '/')) return true;
+      const delta = relative(rootPath, candidatePath);
+      if (delta !== '..' && !delta.startsWith('..' + sep) && !isAbsolute(delta)) return true;
     }
   }
   return false;

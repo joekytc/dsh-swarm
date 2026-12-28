@@ -55,6 +55,15 @@ const policy = (repo: Record<string, unknown>) => ({
 beforeEach(() => {
   git.branches = { [git.root]: 'master', [git.inRepo]: 'feat/work', [git.external]: 'feat/work', [git.outside]: 'feat/work' };
 });
+it('validates Windows repository bindings without rewriting the approval snapshot', () => {
+  const body = policy({ repoDir: 'C:\\work\\project', executionDir: 'C:/work/.worktree/project',
+    commonGitDir: 'C:\\work\\project\\.git', baseBranch: 'main', targetBranch: 'feat/work', mergeTarget: null });
+  const snapshot = structuredClone(body);
+  expect(validatePolicy(body)).toEqual({ ok: true, value: snapshot });
+  expect(body).toEqual(snapshot);
+  expect(validatePolicy({ ...body, repo: { ...body.repo, executionDir: 'C:relative' } })).toMatchObject({ ok: false });
+});
+
 describe('verification item repository selection', () => {
   function planWithRepoIndex(repoIndex?: number, additional = false) {
     const approvedRepo = { ...policy({}).repo, targetBranch: 'feat/work' };

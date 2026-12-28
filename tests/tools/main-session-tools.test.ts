@@ -12,7 +12,7 @@ import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1320,14 +1320,15 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     }
   });
 
-  it.each(['container-per-repo', 'container-partial', 'container-move', 'container', 'container-url', 'container-search', 'advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change', 'restore-url', 'restore-readback-url', 'restore-path-mismatch'] as const)(
+  it.each(['container-relative', 'container-per-repo', 'container-partial', 'container-move', 'container', 'container-url', 'container-search', 'advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change', 'restore-url', 'restore-readback-url', 'restore-path-mismatch'] as const)(
     'routes the semantic draft through the registered save and start tools: %s', async scenario => {
       const dir = mkdtempSync(join(tmpdir(), 'semantic-planning-'));
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'semantic-repo-')));
       const partial = scenario === 'container-partial';
       const moving = partial || scenario === 'container-move';
       const localPerRepo = scenario === 'container-per-repo';
-      const container = moving || localPerRepo || scenario === 'container' || scenario === 'container-url' || scenario === 'container-search';
+      const relativeRepos = scenario === 'container-relative';
+      const container = relativeRepos || moving || localPerRepo || scenario === 'container' || scenario === 'container-url' || scenario === 'container-search';
       const workspaceDir = container ? join(root, 'z-primary') : root;
       const sibling = join(root, 'a-additional');
       const destinations = ['.worktree/z-primary-dual', '.worktree/dev_demo/a-additional'];
@@ -1342,6 +1343,9 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         git('commit', '-m', 'Initial runner');
         const initialSha = git('rev-parse', 'HEAD');
         if (container) git('clone', '--local', workspaceDir, sibling);
+        if (relativeRepos) for (const directory of [workspaceDir, sibling]) {
+          git('-C', directory, 'update-ref', 'refs/remotes/origin/master', initialSha);
+        }
         if (moving) for (const repo of partial ? [workspaceDir] : [workspaceDir, sibling]) {
           git('-C', repo, 'worktree', 'add', '-b', 'feat/dual', join(repo, '.worktree', 'feat-dual'), initialSha);
         }
@@ -1361,13 +1365,14 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         const requirementName = '登录超时提示';
         const prdUrl = 'https://docs.example.test/login';
         const designDecisions = ['超时弹窗保留输入，用户可重试。'];
+        const repoPaths = relativeRepos ? ['z-primary', 'a-additional'] : [workspaceDir, sibling];
         const draft = {
           ...(container ? {
-            repoPaths: [workspaceDir, sibling], ...(localPerRepo ? {} : { targetBranch: 'feat/dual' }), ...(moving ? {} : { executionMode: 'in-repo-worktree', worktreeName: 'feat-dual' }),
-            targetRepos: [workspaceDir, sibling].map((path, index) => ({
-              path, role: index ? 'additional' : 'primary', baseBranch: 'main', baselineSha: initialSha,
+            repoPaths, ...(localPerRepo ? {} : { targetBranch: 'feat/dual' }), ...(moving || relativeRepos ? {} : { executionMode: 'in-repo-worktree', worktreeName: 'feat-dual' }),
+            targetRepos: repoPaths.map((path, index) => ({
+              path, role: index ? 'additional' : 'primary', baseBranch: relativeRepos ? 'origin/master' : 'main', baselineSha: initialSha,
               targetBranch: 'feat/dual', mergeTarget: null, dirtyFiles: moving && !(partial && index === 1) ? ['.worktree/'] : [],
-              ...(moving ? { executionDir: destinations[index] } : {}),
+              ...(moving || relativeRepos ? { executionDir: destinations[index] } : {}),
               runner: { runner: 'vitest', command: ['npm', 'test'], source: 'package.json#scripts.test' },
             })),
           } : {}),
@@ -1409,6 +1414,15 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           expect(scenario === 'runner-unavailable' ? stored.policyCandidate?.repo.baselineSha : stored.policyCandidate?.repo.baselineSha ?? undefined)
             .toBe(scenario === 'runner-unavailable' ? undefined : initialSha);
           expect(stored.manifest.repo.localPath).toBe(workspaceDir);
+          if (relativeRepos) {
+            expect((await svc.snapshot()).chains.size).toBe(0);
+            for (const [index, path] of [workspaceDir, sibling].entries()) {
+              const executionDir = join(root, destinations[index]!);
+              expect(stored.targetRepos?.[index]).toMatchObject({ path, executionDir, mergeTarget: null, baselineSha: initialSha });
+              expect(existsSync(executionDir)).toBe(false);
+              expect(git('-C', path, 'branch', '--list', 'feat/dual')).toBe('');
+            }
+          }
           expect(stored.executionContract).toBeUndefined();
           expect((await save.execute({ requirementName, draft }, exec) as { ref: string }).ref).toBe(saved.ref);
         }
@@ -1495,7 +1509,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           expect(board.specCards.get(first.specCardId)?.attachments.filter(a => a.kind === 'file-prefetch').map(a => a.ref)).toEqual([workspaceDir, sibling]);
           for (const repo of [workspaceDir, sibling]) {
             const old = join(repo, '.worktree', 'feat-dual');
-            const execution = moving ? join(root, destinations[repo === workspaceDir ? 0 : 1]!) : old;
+            const execution = moving || relativeRepos ? join(root, destinations[repo === workspaceDir ? 0 : 1]!) : old;
             if (moving) {
               if (!partial || repo === workspaceDir) expect(JSON.stringify(ask.mock.calls)).toContain(old);
               expect(JSON.stringify(ask.mock.calls)).toContain(execution);

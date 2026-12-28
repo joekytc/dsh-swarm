@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { buildRepoSlug } from './memory.js';
+import { isHostAbsolutePath, resolveWorkspacePath } from './path-containment.js';
 
 export type PlanningRepoTarget =
   | { kind: 'resolved'; targetDir: string; repoSlug: string; targetType: 'git' | 'greenfield' }
@@ -89,6 +90,7 @@ function probeGreenfieldChildRepos(workspace: string): ChildGitRepo[] {
 
 /** Before a checklist is read, its URL may name any direct repository in the container. */
 export function planningRepoSlugs(workspaceDir: string): string[] {
+  if (!isHostAbsolutePath(workspaceDir)) return [];
   const workspace = canonicalDirectory(workspaceDir, 'workspace');
   if (typeof workspace !== 'string') return [];
   const probe = probeGitRoot(workspace);
@@ -117,12 +119,17 @@ function resolvedGitTarget(targetDir: string): PlanningRepoTarget {
  * the deterministic fallback. One chain still has exactly one primary repo.
  */
 export function resolvePlanningRepoTarget(workspaceDir: string | null, requestedPath?: string): PlanningRepoTarget {
-  if (workspaceDir === null || !workspaceDir.trim()) {
+  if (workspaceDir === null || !isHostAbsolutePath(workspaceDir)) {
     return rejected('workspace-missing', 'No captured planning workspace is available. Run the planning route to capture the target workspace first.');
   }
 
   const workspace = canonicalDirectory(workspaceDir, 'workspace');
   if (typeof workspace !== 'string') return workspace;
+  if (requestedPath !== undefined) {
+    const absolute = resolveWorkspacePath(workspace, requestedPath);
+    if (!absolute) return rejected('requested-path-invalid', 'Use a workspace-relative path or a fully qualified local path.');
+    requestedPath = absolute;
+  }
   const workspaceProbe = probeGitRoot(workspace);
   if (workspaceProbe.kind === 'rejected') return workspaceProbe;
 

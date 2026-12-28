@@ -1,4 +1,6 @@
 import { planningDirtyFiles } from '../services/planning-dirty-files.js';
+import { localPathComparisonKey, resolveWorkspacePath } from '../domain/path-containment.js';
+import { checkRegisteredWorktree } from '../services/worktree-binding.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
 import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
@@ -11,8 +13,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { readFile, lstat } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
-import { canonicalizeAuthorizationPath, isPathInside } from '../dispatcher/target-repo.js';
+import { basename, join } from 'node:path';
+import { canonicalizeAuthorizationPath, isPathInside, pathsOverlap } from '../dispatcher/target-repo.js';
 import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journal.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
@@ -46,9 +48,9 @@ function remoteChecklistRefToLocal(ref: string): string | null {
   return match ? `${LOCAL_CHECKLIST_PREFIX}${match[1]}/${match[2]}` : null;
 }
 
-function captureDraftRepo(workspace: string | null, requestedRepoPath?: string): { repo: PlanningChecklist['manifest']['repo']; candidateBranch?: string; greenfield: boolean } {
+function captureDraftRepo(workspace: string | null, requestedRepoPath?: string, field = 'draft.repoPath'): { repo: PlanningChecklist['manifest']['repo']; candidateBranch?: string; greenfield: boolean } {
   const target = resolvePlanningRepoTarget(workspace, requestedRepoPath ?? workspace ?? undefined);
-  if (target.kind === 'rejected') throw new Error(`[${target.code}] ${target.reason} Recovery: keep the original /plan workspace and pass draft.repoPaths (first entry = primary) with the repositories discovered by planning research, or rerun /plan from that repository.`);
+  if (target.kind === 'rejected') throw new Error(`[${target.code}] ${field}: ${target.reason} Recovery: keep the original /plan workspace and pass draft.repoPaths (first entry = primary) with the repositories discovered by planning research, or rerun /plan from that repository.`);
   const repo: PlanningChecklist['manifest']['repo'] = { localPath: target.targetDir, dirtyFiles: [] };
   if (target.targetType === 'greenfield') return { repo, greenfield: true };
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
@@ -95,7 +97,10 @@ function normalizeExecutionPaths(input: unknown, workspaceDir: string | null): u
     }
     let executionDir: string | undefined;
     try {
-      if (raw !== undefined) executionDir = resolve(workspace, raw);
+      if (raw !== undefined) {
+        executionDir = resolveWorkspacePath(workspace, raw);
+        if (!executionDir) throw new Error('invalid workspace path');
+      }
       else if (!checklist.executionContract && !checklist.executionMode && typeof repo.path === 'string'
         && typeof repo.baseBranch === 'string' && typeof repo.targetBranch === 'string'
         && isSafeBranchName(repo.targetBranch.trim()) && repo.targetBranch.trim() !== repo.baseBranch.trim()) {
@@ -106,14 +111,16 @@ function normalizeExecutionPaths(input: unknown, workspaceDir: string | null): u
       throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must resolve within the workspace; correct it and retry`]);
     }
     if (executionDir) {
-      if (canonicalizeAuthorizationPath(executionDir) !== executionDir || !isPathInside(executionDir, workspace)) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must be inside the workspace; correct it and retry`]);
+      if (!isPathInside(executionDir, workspace) || canonicalizeAuthorizationPath(executionDir) !== executionDir
+        || executionDir.split(/[\\/]/).some(segment => segment.toLowerCase() === '.git')) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must be inside the workspace outside Git metadata; correct it and retry`]);
       if (checklist.executionMode === 'checkout' && executionDir !== repo.path) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must match the repository in checkout mode; correct it and retry`]);
       if (checklist.executionMode === 'in-repo-worktree' && checklist.worktreeName
         && executionDir !== canonicalizeAuthorizationPath(join(repo.path, '.worktree', checklist.worktreeName))) {
         throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must match the in-repo-worktree directory; correct it and retry`]);
       }
-      if (occupied.has(executionDir)) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir duplicates another repository execution path; select distinct paths and retry`]);
-      occupied.add(executionDir);
+      const key = localPathComparisonKey(executionDir);
+      if (occupied.has(key)) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir duplicates another repository execution path; select distinct paths and retry`]);
+      occupied.add(key);
       return { ...repo, executionDir };
     }
     return repo;
@@ -167,7 +174,8 @@ function canonicalizeDraft(name: string | undefined, input: unknown, workspace: 
     throw new ToolArgsError(['draft.targetRepos must contain repository entries with path and targetBranch; correct the entries and retry']);
   }
   const requestedRepoPath = draft.repoPaths?.[0] ?? draft.repoPath ?? draft.targetRepos?.[0]?.path;
-  const { repo, candidateBranch, greenfield } = captureDraftRepo(workspace, requestedRepoPath);
+  const primaryField = draft.repoPaths?.length ? 'draft.repoPaths[0]' : draft.repoPath ? 'draft.repoPath' : 'draft.targetRepos[0].path';
+  const { repo, candidateBranch, greenfield } = captureDraftRepo(workspace, requestedRepoPath, primaryField);
   const resolvedRepoPaths = draft.repoPaths?.length
     ? draft.repoPaths.map((path, index) => {
         const target = resolvePlanningRepoTarget(workspace, path);
@@ -935,6 +943,23 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             }
           }
         }
+        for (const [index, repo] of (submitted.targetRepos ?? []).entries()) {
+          if (!repo.executionDir || repo.executionDir === repo.path) continue;
+          const field = `checklist.targetRepos[${index}].executionDir`;
+          const execution = repo.executionDir;
+          if (submitted.targetRepos?.some(other => other !== repo && (pathsOverlap(execution, other.path)
+            || (other.executionDir && pathsOverlap(execution, other.executionDir))))) {
+            throw new ToolArgsError([`${field} overlaps another repository or worktree; choose separate paths and retry`]);
+          }
+          try { await lstat(execution); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            throw new ToolArgsError([`${field} unavailable; verify the directory and retry`]);
+          }
+          const result = await checkRegisteredWorktree({ targetRepoDir: repo.path, worktreeDir: repo.executionDir,
+            executionDir: repo.executionDir, targetBranch: repo.targetBranch, workspaceDir: wsDir ?? undefined, signal: exec?.signal });
+          if (result.kind !== 'registered') throw new ToolArgsError([`${field}: ${result.reason}; select a registered worktree or an unused path and retry`]);
+        }
         const verification = await verifyPlanningEvidence(target.targetDir, submitted.manifest);
         const verifiedErrors = [...validatePlanningChecklist(submittedInput, { verifiedPaths: verification.verifiedPaths, newSave: true }), ...examplePlaceholders(submittedInput)];
         if (verifiedErrors.length > 0) failChecklist(verifiedErrors, true);
@@ -1368,12 +1393,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const namedLocalDestination = destinationName ? buildRepoSlug(target.targetDir) + '/' + destinationName : null;
         if (pendingScan?.approval && planningScope && principal) {
           const slug = buildChecklistSlug(frozen.requirementName ?? frozen.spec.problem);
-          const pendingTempRef = args.restoreRef?.startsWith(`${deps.tempDir()}/`) ? args.restoreRef : undefined;
+          const pendingTempRef = args.restoreRef && isTemporaryChecklistRef(args.restoreRef, deps.tempDir()) ? args.restoreRef : undefined;
           const destination = pendingScan.writeIntent?.targetRef ?? pendingScan.savedRef ?? restoreRef ?? pendingTempRef ?? (local
             ? `${checklistPrefix}${namedLocalDestination ?? `${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`}`
             : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${destinationName ?? `${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`}`);
-          const temporary = destination.startsWith(`${deps.tempDir()}/`)
-            && !destination.slice(deps.tempDir().length + 1).includes('/') && !destination.includes('\\');
+          const temporary = isTemporaryChecklistRef(destination, deps.tempDir());
           if ((!temporary && !destination.startsWith(checklistPrefix)) || destination.split('/').some(part => part === '.' || part === '..')) {
             throw new Error('[runner-scan-pending-ref-conflict] Checklist destination is outside the configured save scope');
           }
@@ -1426,7 +1450,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         let kbFailure: KbWriteFailure | undefined;
         // 恢复路径（内存丢失后重建）：传 restoreRef 则覆盖原页，不产生重复页
         const writeRestoreRef = pendingScan?.savedRef ?? restoreRef;
-        if (pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)) {
+        if (pendingScan?.savedRef && isTemporaryChecklistRef(pendingScan.savedRef, deps.tempDir())) {
           const { writeFileSync } = await import('node:fs');
           writeFileSync(pendingScan.savedRef, body, 'utf8');
           await recordSaved(pendingScan.savedRef);
@@ -1545,8 +1569,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         kbFailure = !localWritten || localWritten.ok ? remoteKbFailure : localWritten;
         if (!isWikiError(kbFailure.error)) throw kbFailure.error;
         // KB 不可达 → 临时目录兜底；kbWriteFailed 必须显式回传，禁止静默降级
-        const localPath = pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)
-          ? pendingScan.savedRef : `${deps.tempDir()}/${session}-${contentKey}.md`;
+        const localPath = join(deps.tempDir(), `${session}-${contentKey}.md`);
         const { writeFileSync, mkdirSync } = await import('node:fs');
         try {
           mkdirSync(deps.tempDir(), { recursive: true, mode: 0o700 });

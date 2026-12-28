@@ -1,4 +1,5 @@
 // src/domain/planning-checklist.ts
+import { isAbsoluteLocalPath, localPathComparisonKey } from './path-containment.js';
 import type { SpecCardAttachment, SpecCardSections } from './types.js';
 import { validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
@@ -558,14 +559,14 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
       const keys = ['path', 'role', 'baseBranch', 'baselineSha', 'targetBranch', 'mergeTarget', 'executionDir', 'runner', 'dirtyFiles'];
       const extra = Object.keys(repo).find(key => !keys.includes(key));
       if (extra) errors.push(`${path}.${extra} is unknown; remove the field and retry`);
-      if (typeof repo.path !== 'string' || !repo.path.startsWith('/') || repo.path.includes('\0')) errors.push(`${path}.path must be absolute; provide the captured repository path and retry`);
+      if (!isAbsoluteLocalPath(repo.path)) errors.push(`${path}.path must be absolute; provide the captured repository path and retry`);
       if (repo.role !== 'primary' && repo.role !== 'additional') errors.push(`${path}.role must be primary or additional; correct it and retry`);
       for (const key of ['baseBranch', 'targetBranch'] as const) {
         if (typeof repo[key] !== 'string' || !isSafeBranchName((repo[key] as string).trim())) errors.push(`${path}.${key} must be a valid non-empty branch; provide one and retry`);
       }
       if (!Object.hasOwn(repo, 'baselineSha') || (repo.baselineSha !== null && (typeof repo.baselineSha !== 'string' || !repo.baselineSha.trim()))) errors.push(`${path}.baselineSha must be a non-empty SHA or null; correct it and retry`);
       if (repo.mergeTarget !== undefined && repo.mergeTarget !== null && (typeof repo.mergeTarget !== 'string' || !isSafeBranchName(repo.mergeTarget.trim()))) errors.push(`${path}.mergeTarget must be a valid branch or null; correct it and retry`);
-      if (repo.executionDir !== undefined && (typeof repo.executionDir !== 'string' || !repo.executionDir.startsWith('/') || repo.executionDir.includes('\0'))) errors.push(`${path}.executionDir must be absolute; provide an absolute path and retry`);
+      if (repo.executionDir !== undefined && !isAbsoluteLocalPath(repo.executionDir)) errors.push(`${path}.executionDir must be absolute; provide an absolute path and retry`);
       if (repo.dirtyFiles !== undefined && (!Array.isArray(repo.dirtyFiles) || repo.dirtyFiles.some(value => typeof value !== 'string' || !value.trim()))) errors.push(`${path}.dirtyFiles must contain non-empty strings; correct it and retry`);
       if (repo.runner !== undefined) {
         const runner = repo.runner as Record<string, unknown> | null;
@@ -587,7 +588,7 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
         errors.push('[target-repos-primary-first] checklist.targetRepos[0].role must be primary and no other entry may be primary; correct the roles and retry');
       }
       const paths = entries.map(entry => entry?.path);
-      if (new Set(paths).size !== paths.length) {
+      if (new Set(paths.map(value => isAbsoluteLocalPath(value) ? localPathComparisonKey(value) : value)).size !== paths.length) {
         errors.push('[target-repos-duplicate] checklist.targetRepos paths must be unique; remove the duplicate repository and retry');
       }
       if (Array.isArray(c['targetRepoPaths']) && (c['targetRepoPaths'].length !== paths.length

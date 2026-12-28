@@ -4,9 +4,6 @@
  * (Node callers pass an fs/realpath-based one, see src/dispatcher/target-repo.ts;
  * without one the lexical normalizer below is used, which collapses '.'/'..'
  * segments but never resolves symlinks).
- *
- * All absolute paths handled here are POSIX-style ('/...'), matching the binding
- * schema (repoDir/workspaceDir must start with '/').
  */
 export type PathCanonicalizer = (input: string) => string;
 export type PathContainment = {
@@ -16,7 +13,14 @@ export type PathContainment = {
 } | {
     kind: 'unresolved';
 };
-/** Lexical normalizer for POSIX-style absolute paths; cannot resolve symlinks. */
+export declare function isDrivePath(value: string): boolean;
+export type LocalPathPlatform = 'win32' | 'posix';
+export declare function hostPathPlatform(): LocalPathPlatform;
+export declare function isAbsoluteLocalPath(value: unknown): value is string;
+export declare function localPathSegments(value: string): string;
+export declare function isHostAbsolutePath(path: unknown, platform?: LocalPathPlatform): path is string;
+export declare function resolveWorkspacePath(workspace: string, path: string, platform?: LocalPathPlatform): string | undefined;
+export declare function localPathComparisonKey(value: string): string;
 export declare function lexicalCanonicalizePath(input: string): string;
 /** Resolve both paths before deciding containment; unresolved paths never count as inside. */
 export declare function classifyPathContainment(child: string, parent: string, canonicalize?: PathCanonicalizer): PathContainment;

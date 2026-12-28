@@ -1,11 +1,25 @@
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, win32 } from 'node:path';
+import { resolveWorkspacePath } from '../../src/domain/path-containment.js';
 import { tmpdir } from 'node:os';
 import { resolvePlanningRepoTarget } from '../../src/domain/planning-repo-target.js';
 
 const temporaryDirs: string[] = [];
+
+it('resolves drive paths independently of the Desktop process directory', () => {
+  const workspace = 'C:\\work\\sample';
+  for (const target of ['repo-a', '.worktree/feature/repo-b']) {
+    const expected = win32.join(workspace, target);
+    for (const spelling of [target, expected, expected.replaceAll('\\', '/')]) {
+      expect(resolveWorkspacePath(workspace, spelling, 'win32')).toBe(expected);
+    }
+  }
+  for (const invalid of ['C:repo', '/repo', '\\repo', '\\\\server\\share', '//?/C:/repo', 'repo:stream', 'aux.txt', 'foo./file', 'bad\0path']) {
+    expect(resolveWorkspacePath(workspace, invalid, 'win32')).toBeUndefined();
+  }
+});
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));

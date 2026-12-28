@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { isHostAbsolutePath } from '../domain/path-containment.js';
 import { resolveApprovedRepoBindings, resolveChainBranchSemantics } from '../domain/contract-policy.js';
 import type { BoardState, Task } from '../domain/types.js';
 
@@ -75,6 +76,10 @@ export function isPathInside(child: string, parent: string): boolean {
   return classifyPathContainment(child, parent).kind === 'inside';
 }
 
+export function pathsOverlap(left: string, right: string): boolean {
+  return isPathInside(left, right) || isPathInside(right, left);
+}
+
 /**
  * The approved repository for a chain, read only from the binding: the
  * file-prefetch attachments of the approved SpecCard, primary = first. This is
@@ -87,7 +92,7 @@ type CanonicalRepoPath =
   | { ok: false; rejection: { kind: 'rejected'; code: TargetRepoRejectionCode; reason: string; index: number } };
 
 function canonicalRepoPath(input: unknown, label: string, index: number, code: TargetRepoRejectionCode): CanonicalRepoPath {
-  if (typeof input !== 'string' || !input.trim() || !isAbsolute(input)) {
+  if (typeof input !== 'string' || !input.trim() || !isHostAbsolutePath(input)) {
     return { ok: false, rejection: { kind: 'rejected', code, index, reason: `${label} index=${index} 必须是可解析的绝对路径；请用 /openspec 新建合规链并在批准前配置有效目标。` } };
   }
   try { return { ok: true, path: canonicalizeAuthorizationPath(input) }; }
@@ -203,7 +208,7 @@ export function resolveTargetRepoDir(task: Task, state: BoardState): TargetRepoR
   }
   for (const [index, marker] of markers.entries()) {
     const markerPath = marker[1]!.trim();
-    if (!markerPath || !isAbsolute(markerPath)) {
+    if (!markerPath || !isHostAbsolutePath(markerPath)) {
       return { kind: 'rejected', code: 'marker-path-invalid', index, reason: `D 卡 TARGET_REPO index=${index} 必须是绝对路径；修复 D 卡后重交。` };
     }
     let canonicalMarker: string;

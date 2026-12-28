@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { isHostAbsolutePath as isAbsolute } from '../domain/path-containment.js';
 import { isPathInside } from '../dispatcher/target-repo.js';
 
 export interface WorktreeBindingInput {
@@ -123,7 +124,7 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   const targetBranchRef = targetBranch
     ? targetBranch.startsWith('refs/heads/') ? targetBranch : `refs/heads/${targetBranch}`
     : '';
-  const rel = targetRoot === binding.workdir ? '' : binding.workdir.startsWith(targetRoot + '/') ? binding.workdir.slice(targetRoot.length + 1).split('/') : [];
+  const rel = relative(targetRoot, binding.workdir).split(sep);
   const inRepoPath = rel.length === 2 && rel[0] === '.worktree' && rel[1] === input.worktreeName;
   const approvedDelivery = explicitBase || input.executionDir !== undefined;
   if (approvedDelivery && targetBranchRef && entry.branch !== targetBranchRef) {

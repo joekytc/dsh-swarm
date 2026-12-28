@@ -6,6 +6,7 @@ import { requestPlanningPolicyApproval, verifyPlanningPolicyApproval, type UserQ
 import { approvedWorktreePath, planWorktreeMoves } from './worktree-bootstrap.js';
 import { isPathInside } from '../dispatcher/target-repo.js';
 import { readRunnerScanArtifact } from './tdd-plan-preflight.js';
+import { originTrackingRef } from '../domain/branch-name.js';
 import { execFileSync } from 'node:child_process';
 
 export interface PlanningStartProof {
@@ -46,7 +47,15 @@ function liveRepositoryDrift(policy: PolicyBody): string | null {
     for (const repo of approvedRepoBindings(policy)) {
       const git = (...args: string[]) => execFileSync('git', ['-C', repo.repoDir, ...args],
         { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-      if (git('symbolic-ref', '--quiet', '--short', 'HEAD') !== branchSemanticsOf(repo)?.baseBranch) return 'planning-branch-changed';
+      const base = branchSemanticsOf(repo)?.baseBranch;
+      const tracking = originTrackingRef(base);
+      if (tracking && approvedWorktreePath(repo)) {
+        if (!repo.baselineSha || git('rev-parse', '--verify', '--end-of-options', tracking + '^{commit}') !== repo.baselineSha) {
+          return 'planning-baseline-review-required';
+        }
+        continue;
+      }
+      if (git('symbolic-ref', '--quiet', '--short', 'HEAD') !== base) return 'planning-branch-changed';
       if (policy.additionalRepos?.length && repo.baselineSha && git('rev-parse', '--verify', 'HEAD^{commit}') !== repo.baselineSha) {
         return 'planning-baseline-review-required';
       }
@@ -155,7 +164,7 @@ export async function inspectPlanningStart(input: PlanningStartInput): Promise<P
     if (raw.draftDigest !== canonicalDigest(planningDraftSnapshot(input.checklist))
       || canonicalDigest(raw.checklist) !== canonicalDigest(checkpoint) || !input.checklist.executionContract) return { failure: 'checkpoint-mismatch' };
     const contract = input.checklist.executionContract;
-    if (contract.policy.body.additionalRepos?.length) {
+    if (contract.policy.body.additionalRepos?.length || originTrackingRef(contract.policy.body.repo.baseBranch)) {
       const drift = liveRepositoryDrift(contract.policy.body);
       if (drift) return { failure: drift };
     }

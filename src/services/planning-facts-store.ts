@@ -1,4 +1,5 @@
-import { isAbsolute, normalize } from 'node:path';
+import { normalize } from 'node:path';
+import { isHostAbsolutePath } from '../domain/path-containment.js';
 import { canonicalDigest, type ArtifactRef, type ContractArtifactStore } from '../domain/execution-contract.js';
 import { validatePrefetchManifest, type PrefetchManifest } from '../domain/prefetch-manifest.js';
 
@@ -20,7 +21,7 @@ export interface PlanningPrefetchFacts {
 function validScope(scope: PlanningFactsScope): boolean {
   return !!scope && typeof scope.sessionId === 'string' && !!scope.sessionId.trim()
     && scope.sessionId !== 'session_main' && typeof scope.generation === 'string' && !!scope.generation.trim()
-    && typeof scope.repoDir === 'string' && isAbsolute(scope.repoDir) && normalize(scope.repoDir) === scope.repoDir;
+    && typeof scope.repoDir === 'string' && isHostAbsolutePath(scope.repoDir) && normalize(scope.repoDir) === scope.repoDir;
 }
 
 function validResult(raw: unknown, scope: PlanningFactsScope): raw is PlanningPrefetchFacts {

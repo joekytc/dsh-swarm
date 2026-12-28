@@ -7,6 +7,7 @@
 //   DT 评审页     projects/<repoSlug>/ch_<id>/review/<name>.md   （DT wiki_write + 写护栏强制）
 //   独立评审报告  projects/<repoSlug>/reviews/<topic>-<ymd>/     （独立 DT 模式 wiki_write，形态由 domain/ocr-review 判定）
 //   经验          projects/<repoSlug>/learnings/、projects/<repoSlug>/ch_<id>/learnings/
+import { localPathSegments } from '../domain/path-containment.js';
 import { resolve } from 'node:path';
 import { WikiError } from './wiki-vault-client.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
@@ -40,7 +41,9 @@ export function checklistTitleFileName(title: string): string {
 }
 
 export function isTemporaryChecklistRef(ref: string, root: string): boolean {
-  return ref.startsWith(root + '/') && /^[A-Za-z0-9_-]+\.md$/.test(ref.slice(root.length + 1));
+  const path = localPathSegments(ref);
+  const prefix = localPathSegments(root) + '/';
+  return path.startsWith(prefix) && /^[A-Za-z0-9_-]+\.md$/.test(path.slice(prefix.length));
 }
 
 export function isRepoChecklistRef(ref: string, repoSlug: string, pagePrefix = 'projects/'): boolean {
