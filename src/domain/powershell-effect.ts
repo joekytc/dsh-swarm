@@ -11,7 +11,7 @@
  */
 
 import { CODE_FILE_RE } from './write-markers.js';
-import { classifyGitInvocation } from './git-spec.js';
+import { classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
 import { evaluateInlineScript, type ShellGuardPolicy, type ShellGuardVerdict } from './command-effect.js';
 
 const ALLOW: ShellGuardVerdict = { ok: true };
@@ -90,7 +90,7 @@ function checkTarget(target: string, policy: ShellGuardPolicy, cwd: string): She
   return null;
 }
 
-interface Word { value: string; dynamic: boolean; hereString?: string; }
+interface Word { value: string; dynamic: boolean; hereString?: string; quotedStart?: boolean; }
 
 function tokenize(statement: string): Word[] {
   const words: Word[] = [];
@@ -101,6 +101,7 @@ function tokenize(statement: string): Word[] {
     let buf = '';
     let dynamic = false;
     let quote: '"' | "'" | null = null;
+    const startsQuoted = ch === "'" || ch === '"';
     while (i < statement.length) {
       const c = statement[i]!;
       if (quote === "'") {
@@ -120,7 +121,7 @@ function tokenize(statement: string): Word[] {
       buf += c; i++;
     }
     const here = /^__HERESTRING_(\d+)__$/.exec(buf);
-    words.push(here ? { value: buf, dynamic: false, hereString: here[1] } : { value: buf, dynamic });
+    words.push(here ? { value: buf, dynamic: false, hereString: here[1] } : { value: buf, dynamic, quotedStart: startsQuoted });
   }
   return words;
 }
@@ -141,22 +142,116 @@ function splitStatements(command: string): string[] {
   const statements: string[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
+  let parens = 0;
+  let braces = 0;
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
     if (quote) {
+      if (quote === '"' && ch === '`' && i + 1 < command.length) { current += ch + command[i + 1]!; i++; continue; }
+      if (quote === "'" && ch === "'" && command[i + 1] === "'") { current += "''"; i++; continue; }
       current += ch;
       if (ch === quote) quote = null;
       continue;
     }
+    if (ch === '`' && i + 1 < command.length) { current += ch + command[i + 1]!; i++; continue; }
     if (ch === "'" || ch === '"') { quote = ch; current += ch; continue; }
-    if (ch === ';' || ch === '\n' || ch === '|') {
-      if (ch === '|' && command[i + 1] === '|') { i++; }
-      statements.push(current); current = ''; continue;
+    if (ch === '(') { parens++; current += ch; continue; }
+    if (ch === ')') { if (parens > 0) parens--; current += ch; continue; }
+    if (ch === '{') { braces++; current += ch; continue; }
+    if (ch === '}') { if (braces > 0) braces--; current += ch; continue; }
+    if (parens === 0 && braces === 0) {
+      if (ch === ';' || ch === '\n' || ch === '|') {
+        if (ch === '|' && command[i + 1] === '|') { i++; }
+        statements.push(current); current = ''; continue;
+      }
+      if (ch === '&' && command[i + 1] === '&') { i++; statements.push(current); current = ''; continue; }
     }
     current += ch;
   }
   statements.push(current);
   return statements.map(s => s.trim()).filter(Boolean);
+}
+
+/** Extract `$(...)` bodies evaluated by PowerShell: outside quotes and inside double quotes, never inside single quotes. */
+function extractSubexpressions(command: string): string[] {
+  const bodies: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") { if (command[i + 1] === "'") i++; else quote = null; }
+      continue;
+    }
+    if (ch === '`' && i + 1 < command.length) { i++; continue; }
+    if (quote === '"') {
+      if (ch === '"') { quote = null; continue; }
+    } else {
+      if (ch === "'") { quote = "'"; continue; }
+      if (ch === '"') { quote = '"'; continue; }
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      let depth = 1;
+      let k = i + 2;
+      let innerQuote: '"' | "'" | null = null;
+      let inner = '';
+      for (; k < command.length && depth > 0; k++) {
+        const c = command[k]!;
+        if (innerQuote === "'") {
+          if (c === "'") { if (command[k + 1] === "'") { inner += "''"; k++; continue; } innerQuote = null; }
+          inner += c; continue;
+        }
+        if (c === '`' && k + 1 < command.length) { inner += c + command[k + 1]!; k++; continue; }
+        if (innerQuote === '"') {
+          if (c === '"') innerQuote = null;
+          inner += c; continue;
+        }
+        if (c === "'" || c === '"') { innerQuote = c; inner += c; continue; }
+        if (c === '(') depth++;
+        if (c === ')') { depth--; if (depth === 0) break; }
+        inner += c;
+      }
+      if (depth === 0) {
+        bodies.push(inner);
+        i = k - 1;
+      }
+    }
+  }
+  return bodies;
+}
+
+/** Extract plain `(…)` grouping bodies outside quotes; `$()` bodies are handled by extractSubexpressions. */
+function extractParenthesizedGroups(command: string): string[] {
+  const bodies: string[] = [];
+  let quote: '"' | "'" | null = null;
+  let depth = 0;
+  let start = -1;
+  let fromSubexpression = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") { if (command[i + 1] === "'") i++; else quote = null; }
+      continue;
+    }
+    if (ch === '`' && i + 1 < command.length) { i++; continue; }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === '(') {
+      if (depth === 0) { start = i + 1; fromSubexpression = command[i - 1] === '$'; }
+      depth++;
+      continue;
+    }
+    if (ch === ')' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        if (!fromSubexpression) bodies.push(command.slice(start, i));
+        start = -1;
+      }
+    }
+  }
+  return bodies;
 }
 
 function optionValues(words: Word[], names: readonly string[]): Word[] {
@@ -231,19 +326,42 @@ function checkInline(interpreter: string, words: Word[], hereString: string | un
   if (!code && hereString !== undefined) code = hereString;
   if (!code && words.some(w => w.value === '-')) code = hereString;
   if (!code) return null;
-  const verdict = evaluateInlineScript(code, { ...policy, cwd });
+  const slashComments = interpreter === 'node' || interpreter === 'node.exe' || interpreter === 'php' || interpreter === 'php.exe';
+  const verdict = evaluateInlineScript(code, { ...policy, cwd }, { slashComments });
   return verdict.ok ? null : verdict;
 }
 
-function checkPowerShellStatement(words: Word[], policy: ShellGuardPolicy, cwd: string, hereString: string | undefined): { verdict: ShellGuardVerdict | null; cwd?: string } {
+function parseAssignment(statement: string): { name: string; literal?: string; rhsText: string } | null {
+  const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$/.exec(statement);
+  if (!match) return null;
+  const rhsText = match[2]!.trim();
+  const sq = /^'([^']*)'$/.exec(rhsText);
+  const dq = /^"([^"$`]*)"$/.exec(rhsText);
+  return { name: match[1]!.toLowerCase(), literal: sq ? sq[1] : dq ? dq[1] : undefined, rhsText };
+}
+
+function checkPowerShellStatement(words: Word[], policy: ShellGuardPolicy, cwd: string, hereString: string | undefined, vars: Map<string, string>, depth: number): { verdict: ShellGuardVerdict | null; cwd?: string } {
   // Call operator: `& 'C:\tools\python.exe' -c …`
-  let index = 0;
-  if (words[index]?.value === '&') index++;
-  const argv = words.slice(index);
+  const argv = words.slice();
+  let hasCallOperator = false;
+  if (argv[0]?.value === '&') { hasCallOperator = true; argv.shift(); }
+  else if (argv[0]?.value.startsWith('&') && argv[0]!.value.length > 1) { hasCallOperator = true; argv[0] = { ...argv[0]!, value: argv[0]!.value.slice(1) }; }
   if (!argv.length) return { verdict: null };
-  const headRaw = argv[0]!;
-  const head = baseName(headRaw.value);
-  const lowerHead = headRaw.value.toLowerCase();
+  let headWord = argv[0]!;
+  if (!hasCallOperator && headWord.quotedStart) return { verdict: null };
+  if (headWord.value.startsWith('$')) {
+    if (!hasCallOperator) return { verdict: null };
+    const ref = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(headWord.value);
+    const resolved = ref ? vars.get(ref[1]!.toLowerCase()) : undefined;
+    if (resolved === undefined) {
+      return { verdict: deny('opaque', 'PowerShell variable command head cannot be resolved; invoke the command directly (e.g. git status, go test, python -c ...) instead of an unresolved variable') };
+    }
+    headWord = { value: resolved, dynamic: false };
+    argv[0] = headWord;
+  }
+  const headRaw = headWord;
+  const head = baseName(headWord.value);
+  const lowerHead = headWord.value.toLowerCase();
 
   if (['set-location', 'cd', 'chdir', 'push-location', 'sl'].includes(lowerHead)) {
     const target = argv[1];
@@ -297,21 +415,21 @@ function checkPowerShellStatement(words: Word[], policy: ShellGuardPolicy, cwd: 
     const verdict = classifyGitInvocation(gitArgv, { allowWorktreeAdd: policy.allowWorktreeAdd || policy.planWorktreeAdd, reviewOnly: policy.reviewOnly });
     if (verdict.writeOutput) return { verdict: deny('git-output', 'git output option') };
     if (verdict.cls !== 'read') return { verdict: deny('git', 'git ' + (verdict.verb ?? '?') + ' is not read-only') };
-    if (verdict.verb === 'worktree' && gitArgv.includes('add')) {
-      const rest = gitArgv.slice(3);
-      const valueOpts = ['-b', '-B', '--reason'];
-      const flagOpts = ['-f', '--force', '--detach', '--checkout', '--no-checkout', '--lock', '--quiet', '--orphan', '--guess-remote', '--no-guess-remote', '--track', '--no-track', '--verbose'];
-      const positions: string[] = [];
-      for (let i = 0; i < rest.length; i++) {
-        const token = rest[i]!;
-        if (token.startsWith('-') && token !== '-') {
-          if (valueOpts.includes(token)) { i++; continue; }
-          if (flagOpts.includes(token) || token.startsWith('--reason=')) continue;
-          positions.length = 0; break;
-        }
-        positions.push(token);
+    const gitParsed = parseGitInvocation(gitArgv);
+    if (verdict.verb === 'worktree' && gitParsed.args[0] === 'add') {
+      const positions = worktreeAddPaths(gitParsed.args);
+      let baseCwd = cwd;
+      let baseOk = true;
+      for (const dir of gitParsed.chdirs) {
+        if (!dir || /[~$]/.test(dir)) { baseOk = false; break; }
+        baseCwd = resolvePath(baseCwd, dir);
       }
-      const allowed = policy.planWorktreeAdd || (policy.allowWorktreeAdd && positions.length > 0 && positions.every((value) => isInsideRoot(resolvePath(cwd, value), policy.repoRoot)));
+      const allowed = policy.planWorktreeAdd || (policy.allowWorktreeAdd
+        && baseOk
+        && isInsideRoot(baseCwd, policy.repoRoot)
+        && positions !== null
+        && positions.length > 0
+        && positions.every((value) => !/^[~$]/.test(value) && isInsideRoot(resolvePath(baseCwd, value), policy.repoRoot)));
       if (!allowed) return { verdict: deny('write', 'worktree add outside workspace') };
     }
     return { verdict: null };
@@ -329,14 +447,14 @@ function checkPowerShellStatement(words: Word[], policy: ShellGuardPolicy, cwd: 
   if (head === 'cmd' || head === 'cmd.exe') {
     const commandIndex = argv.findIndex(w => w.value.toLowerCase() === '/c' || w.value.toLowerCase() === '/k');
     if (commandIndex >= 0 && argv[commandIndex + 1]) {
-      return { verdict: evaluatePowerShellCommand(argv.slice(commandIndex + 1).map(w => w.value).join(' '), { ...policy, cwd }) };
+      return { verdict: evaluatePowerShellInternal(argv.slice(commandIndex + 1).map(w => w.value).join(' '), { ...policy, cwd }, cwd, new Map(vars), depth + 1) };
     }
     return { verdict: null };
   }
   if (head === 'pwsh' || head === 'pwsh.exe' || head === 'powershell' || head === 'powershell.exe') {
     const commandIndex = argv.findIndex(w => w.value.toLowerCase() === '-command' || w.value.toLowerCase() === '-c');
     if (commandIndex >= 0 && argv[commandIndex + 1]) {
-      return { verdict: evaluatePowerShellCommand(argv.slice(commandIndex + 1).map(w => w.value).join(' '), { ...policy, cwd }) };
+      return { verdict: evaluatePowerShellInternal(argv.slice(commandIndex + 1).map(w => w.value).join(' '), { ...policy, cwd }, cwd, new Map(vars), depth + 1) };
     }
     return { verdict: deny('opaque', 'PowerShell child process cannot be classified') };
   }
@@ -344,6 +462,11 @@ function checkPowerShellStatement(words: Word[], policy: ShellGuardPolicy, cwd: 
 }
 
 export function evaluatePowerShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict {
+  return evaluatePowerShellInternal(command, policy, policy.cwd, new Map(), 0);
+}
+
+function evaluatePowerShellInternal(command: string, policy: ShellGuardPolicy, initialCwd: string, vars: Map<string, string>, depth: number): ShellGuardVerdict {
+  if (depth > 8) return deny('opaque', 'PowerShell recursion limit');
   const { text, bodies } = extractHereStrings(command);
   // .NET static write APIs and dynamic type construction bypass cmdlet names: fail closed.
   if (/\[\s*(?:System\.)?(?:IO\.)?(?:File|Directory|StreamWriter|StreamReader|FileStream)\s*\]\s*::|::\s*(?:WriteAll\w*|AppendAll\w*|Delete|Move|Copy|Create|Open\w*)\s*\(/i.test(text)
@@ -352,7 +475,7 @@ export function evaluatePowerShellCommand(command: string, policy: ShellGuardPol
     return deny('write-unknown', 'PowerShell .NET file API cannot be classified');
   }
   const statements = splitStatements(text);
-  let cwd = policy.cwd;
+  let cwd = initialCwd;
   let previousHereString: string | undefined;
   for (const statement of statements) {
     const words = tokenize(statement);
@@ -361,14 +484,36 @@ export function evaluatePowerShellCommand(command: string, policy: ShellGuardPol
     if (redirect) return redirect;
     // Script blocks (`& { … }`, `ForEach-Object { … }`) run inner statements: evaluate them.
     for (const inner of extractScriptBlocks(statement)) {
-      const nested = evaluatePowerShellCommand(inner, { ...policy, cwd });
+      const nested = evaluatePowerShellInternal(inner, policy, cwd, new Map(vars), depth + 1);
       if (!nested.ok) return nested;
+    }
+    for (const inner of extractSubexpressions(statement)) {
+      const nested = evaluatePowerShellInternal(inner, policy, cwd, new Map(vars), depth + 1);
+      if (!nested.ok) return nested;
+    }
+    for (const inner of extractParenthesizedGroups(statement)) {
+      const nested = evaluatePowerShellInternal(inner, policy, cwd, new Map(vars), depth + 1);
+      if (!nested.ok) return nested;
+    }
+    const assignment = parseAssignment(statement);
+    if (assignment) {
+      if (assignment.literal !== undefined) vars.set(assignment.name, assignment.literal);
+      else {
+        vars.delete(assignment.name);
+        const rhsWords = tokenize(assignment.rhsText);
+        if (rhsWords.length && !rhsWords[0]!.value.startsWith('$')) {
+          const rhsResult = checkPowerShellStatement(rhsWords, policy, cwd, undefined, vars, depth + 1);
+          if (rhsResult.verdict && !rhsResult.verdict.ok) return rhsResult.verdict;
+        }
+      }
+      previousHereString = undefined;
+      continue;
     }
     if (words.length === 1 && words[0]!.hereString !== undefined) {
       previousHereString = bodies[Number(words[0]!.hereString)] ?? '';
       continue;
     }
-    const result = checkPowerShellStatement(words, policy, cwd, previousHereString);
+    const result = checkPowerShellStatement(words, policy, cwd, previousHereString, vars, depth);
     previousHereString = undefined;
     if (result.verdict && !result.verdict.ok) return result.verdict;
     if (result.cwd !== undefined) cwd = result.cwd;
@@ -384,7 +529,13 @@ function extractScriptBlocks(statement: string): string[] {
   let start = -1;
   for (let i = 0; i < statement.length; i++) {
     const ch = statement[i]!;
-    if (quote) { if (ch === quote) quote = null; continue; }
+    if (quote) {
+      if (quote === '"' && ch === '`' && i + 1 < statement.length) { i++; continue; }
+      if (quote === "'" && ch === "'" && statement[i + 1] === "'") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '`' && i + 1 < statement.length) { i++; continue; }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
     if (ch === '{') { if (depth === 0) start = i + 1; depth++; continue; }
     if (ch === '}' && depth > 0) {

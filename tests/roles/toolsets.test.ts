@@ -1310,6 +1310,166 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
     expect(g(swarm('pwsh', { command: 'Set-Content -Path a.ts -Value x' }))).toContain('只读查询');
   });
 
+  it('内联脚本撇号注释/三引号字符串不吞写调用，只读撇号注释放行', () => {
+    const g = buildSwarmSessionGuard();
+    const denied = [
+      ['pwsh', "@'\n# it's a comment\nopen('/ws/repo/a.php', 'wb').write(b'x')\n'@ | python -"],
+      ['pwsh', 'python -c "# it\'s ok\nopen(\'/ws/repo/a.php\',\'wb\').write(b\'x\')"'],
+      ['bash', `python3 -c "# it's a comment\nopen('/ws/repo/a.php', 'wb').write(b'x')"`],
+      ['pwsh', "@'\nd = '/ws/repo'\ns = \"\"\"class A: pass # it's fine\"\"\"\nrel = 'a.php'\nopen(f'{d}/{rel}', 'wb').write(b'x')\n'@ | python -"],
+      ['pwsh', "@'\n# don't touch\nfrom pathlib import Path\nPath('/ws/repo/a.ts').write_text('x')\n'@ | python -"],
+    ] as const;
+    for (const [tool, command] of denied) {
+      expect(g(swarm(tool, { command })), command).toBeTruthy();
+    }
+    const allowedPwsh = [
+      "@'\n# it's fine to read\nprint(open('/ws/repo/README.md', 'r').read())\n'@ | python -",
+      "@'\n# don't worry\nprint(1 + 1)\n'@ | python -",
+    ];
+    for (const command of allowedPwsh) {
+      expect(g(swarm('pwsh', { command })), command).toBeUndefined();
+    }
+    const allowedBash = [
+      'python3 -c "# it\'s fine to read\nprint(open(\'/ws/repo/README.md\', \'r\').read())"',
+      'python3 -c "# don\'t worry\nprint(1 + 1)"',
+      "node -e \"const s = 'it\\'s fine'; console.log(s)\"",
+    ];
+    for (const command of allowedBash) {
+      expect(g(swarm('bash', { command })), command).toBeUndefined();
+    }
+  });
+
+  it('pwsh 变量命令头解析字面量赋值，未知动态命令头 fail-closed 且可改直写恢复', () => {
+    const g = buildSwarmSessionGuard();
+    const denied = [
+      "$gofmt = 'C:\\D\\tools\\gofmt.exe'\n& $gofmt -w rpc/a.go",
+      "$gofmt = 'C:\\D\\tools\\gofmt.exe'; & $gofmt -w a.go",
+      '$py = \'D:\\tools\\python.exe\'; & $py -c "open(\'/ws/repo/a.php\',\'wb\').write(b\'x\')"',
+      "$gitexe = 'git.exe'; & $gitexe commit -m x",
+      '$g = \'git.exe\'; $g = $other; & $g commit -m x',
+      '$unknown = $env:TOOL_PATH; & $unknown -w a.go',
+      '& $neverDefined -w a.go',
+      "$g = 'gofmt.exe'; & { & $g -w a.go }",
+      "$gofmt='C:\\tools\\gofmt.exe';&$gofmt -w a.go",
+      "$gofmt= 'gofmt.exe'; & $gofmt -w a.go",
+      "&'C:\\tools\\gofmt.exe' -w a.go",
+      "Set-Location 'C:\\D\\workspace\\src\\jz\\.worktree\\dev1224_answer_repay\\qwzs-msg'\n$go = 'C:\\D\\tools\\Go1.18\\go\\bin\\go.exe'\n$gofmt = 'C:\\D\\tools\\Go1.18\\go\\bin\\gofmt.exe'\n& $gofmt -w rpc/internal/logic/salesServiceProcessor_flow_test.go\n& $go vet ./rpc/internal/logic",
+    ];
+    for (const command of denied) {
+      const reason = g(swarm('pwsh', { command }));
+      expect(reason, command).toBeTruthy();
+      expect(reason, command).toMatch(/只读查询|工作流 D 角色完成/);
+    }
+    const allowed = [
+      "$go = 'C:\\D\\tools\\go.exe'; & $go version",
+      "$go = 'C:\\D\\tools\\go.exe'; & $go test ./...",
+      "$gitexe = 'git.exe'; & $gitexe status --short",
+      "$go='go.exe';&$go version",
+      'Get-Content rpc/a.go',
+      "Get-Content $p -Raw | Select-String -Pattern 'mysql' | ForEach-Object { $_.ToString() }",
+      'Select-String -Path $r -Pattern "function handler" -Context 0,8 | ForEach-Object { $_.Context.PreContext; $_.Line; $_.Context.PostContext }',
+      'ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }',
+    ];
+    for (const command of allowed) {
+      expect(g(swarm('pwsh', { command })), command).toBeUndefined();
+    }
+  });
+
+  it('pwsh && 与 $() 子表达式内的写与 git 变更全部拦截，字面量与只读子表达式放行', () => {
+    const g = buildSwarmSessionGuard();
+    const denied = [
+      'Get-Content README.md && Set-Content -Path a.php -Value x',
+      'Get-Item README.md && Set-Content -Path a.php -Value x',
+      'cd qwzs && git commit -m x',
+      'Write-Host $(Set-Content -Path a.php -Value x)',
+      'Write-Host "$(git commit -m x)"',
+      "Write-Host \"$(Set-Content -Path 'a.php' -Value ')')\"",
+      'Write-Host "$(Write-Host $(git commit -m x))"',
+      'Write-Host $(git commit -m x | Out-Null)',
+      'Write-Host $(Set-Content -Path a.php -Value x; Get-Item a.php)',
+      '& { Get-Item a.php; Set-Content -Path a.php -Value x }',
+    ];
+    for (const command of denied) {
+      expect(g(swarm('pwsh', { command })), command).toBeTruthy();
+    }
+    const allowed = [
+      'Get-Content README.md && git status',
+      "Write-Host '$(Set-Content -Path a.php -Value x)'",
+      'Write-Host "$(Get-Content README.md)"',
+      'Write-Host $(git status | Select-Object -First 1)',
+      '& { Get-Item a.php; git status }',
+    ];
+    for (const command of allowed) {
+      expect(g(swarm('pwsh', { command })), command).toBeUndefined();
+    }
+  });
+
+  it('git -C worktree add 按 -C 目录解析目标，外部仓库不漏放、仓内不误拒', () => {
+    const g = buildSwarmSessionGuard();
+    const winCwd = 'C:\\D\\workspace\\src\\jz';
+    const winPwsh = (command: string) => g({ name: 'pwsh', arguments: { command }, agent: { session: { header: { agentPreset: 'swarm', cwd: winCwd } } } } as never);
+    for (const command of [
+      'git -C C:\\D\\other\\repo worktree add sub -b feat/x',
+      'git -C C:\\D\\other\\repo worktree add C:\\D\\workspace\\src\\jz\\.worktree\\ok -b feat/x',
+      'git -C C:\\D\\workspace\\src\\jz\\qwzs worktree add ..\\..\\..\\outside-wt -b feat/x',
+    ]) expect(winPwsh(command), command).toBeTruthy();
+    for (const command of [
+      'git -C C:\\D\\workspace\\src\\jz\\qwzs worktree add C:\\D\\workspace\\src\\jz\\.worktree\\ok -b feat/x',
+      'git -C qwzs worktree add sub-wt -b feat/x',
+    ]) expect(winPwsh(command), command).toBeUndefined();
+
+    for (const command of [
+      'git -C /tmp worktree add /ws/repo/.worktree/ok -b feat/x',
+      'git -C /ws/repo worktree add /tmp/outside -b feat/x',
+    ]) expect(g(swarm('bash', { command })), command).toBeTruthy();
+    for (const command of [
+      'git -C /ws/repo worktree add /ws/repo/.worktree/ok -b feat/x',
+      'git -C qwzs worktree add sub-wt -b feat/x',
+    ]) expect(g(swarm('bash', { command })), command).toBeUndefined();
+  });
+
+  it('内联整除 // 不吞同行写调用、pwsh 括号多语句赋值全量检查、盘符 -C worktree add 不越界', () => {
+    const g = buildSwarmSessionGuard();
+    const winCwd = 'C:\\D\\workspace\\src\\jz';
+    const winPwsh = (command: string) => g({ name: 'pwsh', arguments: { command }, agent: { session: { header: { agentPreset: 'swarm', cwd: winCwd } } } } as never);
+    const winBash = (command: string) => g({ name: 'bash', arguments: { command }, agent: { session: { header: { agentPreset: 'swarm', cwd: winCwd } } } } as never);
+
+    const deniedSwarmBash = [
+      `python3 -c "x = 1 // 2; open('/ws/repo/a.php','w').write('x')"`,
+      `python3 -c "print(7//2); open('/ws/repo/a.php','w').write('x')"`,
+      `python3 -c "x = 1 // 2; import subprocess; subprocess.run(['git', 'commit', '-m', 'x'])"`,
+    ];
+    for (const command of deniedSwarmBash) {
+      expect(g(swarm('bash', { command })), command).toBeTruthy();
+    }
+    const deniedWinPwsh = [
+      "$x = (Write-Host a; Set-Content -Path C:\\D\\workspace\\src\\jz\\a.php -Value x)",
+      "$x = (git status; git -C C:\\D\\workspace\\src\\jz commit -m x)",
+      "$x = (Get-Item (Set-Content -Path C:\\D\\workspace\\src\\jz\\a.php -Value x))",
+      "@'\nx = 1 // 2\nopen('C:\\D\\workspace\\src\\jz\\a.php', 'w').write('x')\n'@ | python -",
+    ];
+    for (const command of deniedWinPwsh) {
+      expect(winPwsh(command), command).toBeTruthy();
+    }
+    for (const command of [
+      'git -C C:/D/other/repo worktree add wt -b feat/x',
+      'git -C C:/D/other/repo worktree add C:/D/workspace/src/jz/.worktree/ok -b feat/x',
+    ]) expect(winBash(command), command).toBeTruthy();
+    expect(winBash('git -C C:/D/workspace/src/jz/qwzs worktree add C:/D/workspace/src/jz/.worktree/ok -b feat/x')).toBeUndefined();
+
+    for (const command of [
+      "$x = (Get-Content README.md; git status)",
+      'Write-Host (1 + 2)',
+      "$files = @('a.php', 'b.php')",
+      "Write-Host '(Set-Content a.php -Value x)'",
+    ]) expect(winPwsh(command), command).toBeUndefined();
+    for (const command of [
+      `python3 -c "x = 1 // 2; print(open('/ws/repo/README.md').read())"`,
+      `python3 -c "# comment with ' apostrophe\nprint(8 // 2)"`,
+      `node -e "const x = 1; // comment\nconsole.log(x)"`,
+    ]) expect(g(swarm('bash', { command })), command).toBeUndefined();
+  });
+
   it('只读会话护栏同样覆盖 pwsh（DT / 独立评审走同一判定源）', () => {
     const dt = buildDTWriteGuard('/ws/repo', 'ch_1');
     const exec = { name: 'pwsh', arguments: { command: 'Set-Content -Path /ws/repo/a.ts -Value x' }, agent: { session: { header: { agentPreset: 'kanban-dt', cwd: '/ws/repo' } } } };
