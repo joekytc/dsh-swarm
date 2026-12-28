@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, normalize } from 'node:path';
+import { join, normalize, parse } from 'node:path';
+import { isHostAbsolutePath } from '../domain/path-containment.js';
 import { canonicalDigest, type ArtifactRef } from '../domain/execution-contract.js';
 import type { PlanningFactsScope } from './planning-facts-store.js';
 
@@ -11,7 +12,7 @@ type Journal = { version: 1; entries: Entry[] };
 function validScope(scope: PlanningFactsScope): boolean {
   return !!scope && typeof scope.sessionId === 'string' && !!scope.sessionId.trim() && scope.sessionId !== 'session_main'
     && typeof scope.generation === 'string' && /^[a-f0-9-]{36}$/.test(scope.generation)
-    && typeof scope.repoDir === 'string' && isAbsolute(scope.repoDir) && normalize(scope.repoDir) === scope.repoDir;
+    && typeof scope.repoDir === 'string' && isHostAbsolutePath(scope.repoDir) && normalize(scope.repoDir) === scope.repoDir;
 }
 function validRef(ref: ArtifactRef): boolean {
   return !!ref && ref.complete === true && ref.mediaType === 'application/json'
@@ -22,7 +23,7 @@ function validRef(ref: ArtifactRef): boolean {
 export class PlanningFactsJournal {
   private readonly root: string;
   constructor(root: string) {
-    if (!isAbsolute(root) || normalize(root) !== root || root === '/') throw new Error('Invalid planning journal root');
+    if (!isHostAbsolutePath(root) || normalize(root) !== root || root === parse(root).root) throw new Error('Invalid planning journal root');
     this.root = root;
   }
   private async locked<T>(fn: () => Promise<T>): Promise<T> {

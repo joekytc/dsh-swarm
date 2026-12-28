@@ -2,6 +2,7 @@ import { afterAll, describe, it, expect, vi } from 'vitest';
 import { ToolArgsError, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { Context } from '@deepseek-ai/cordis';
 import { buildPlanningTools as buildActualPlanningTools } from '../../src/tools/planning-tools.js';
+import { preflightTddPlan } from '../../src/services/tdd-plan-preflight.js';
 import { registerMainSessionTools, planningBySession } from '../../src/tools/main-session-tools.js';
 import { guardToolDefinition } from '../../src/tools/tool-call-guard.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -193,6 +194,43 @@ it('semantic draft uses research-derived target repositories instead of alphabet
   }
 });
 
+it('saves distinct origin/master baselines from workspace-relative repository paths', async () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'dual-baseline-')));
+  try {
+    const { wiki, pages } = makeMemoryWiki();
+    const save = buildPlanningTools(deps({ wiki, resolveWorkspaceDir: () => workspace, v2AdmissionMode: () => 'acceptance',
+      tddPlanPreflight: preflightTddPlan,
+    })).find(tool => tool.name === 'planning_checklist_save')!;
+    const repoPaths = ['repo-b', 'repo-a'];
+    const targetRepos = repoPaths.map((name, index) => {
+      const path = join(workspace, name);
+      mkdirSync(path);
+      const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { encoding: 'utf8' }).trim();
+      git('init', '-q', '-b', 'master');
+      git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', name);
+      const baselineSha = git('rev-parse', 'HEAD');
+      git('update-ref', 'refs/remotes/origin/master', baselineSha);
+      return { path: name, role: index ? 'additional' : 'primary', baseBranch: 'origin/master', baselineSha,
+        targetBranch: 'fix-windows-repro', mergeTarget: null, executionDir: '.worktree/fix-windows-repro/' + name };
+    });
+    const draft = { problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't', docsOnly: true,
+      sources: [{ type: '其他', url: '', note: 'No source' }], prdCollection: [], clarifications: [{ q: 'Scope?', a: 'Local only' }],
+      targetBranch: 'fix-windows-repro', repoPaths, targetRepos };
+    for (const executionDir of ['repo-a/future', '.worktree/fix-windows-repro', '.GIT/objects']) {
+      const conflict = { ...draft, targetRepos: [{ ...targetRepos[0], executionDir }, targetRepos[1]] };
+      await expect((save.execute as Function)({ requirementName: 'Windows planning', draft: conflict }, planningExec))
+        .rejects.toThrow(/targetRepos\[0\].executionDir/);
+      expect(pages.size).toBe(0);
+    }
+    const result = await (save.execute as Function)({ requirementName: 'Windows planning', draft }, planningExec);
+    const restored = extractChecklistJson(pages.get(result.ref)!)!;
+    expect(restored.targetRepos).toMatchObject(targetRepos.map(repo => ({ ...repo,
+      path: join(workspace, repo.path), executionDir: join(workspace, repo.executionDir) })));
+    expect(restored.policyCandidate?.repo.baselineSha).toBe(targetRepos[0]!.baselineSha);
+    expect(restored.policyCandidate?.additionalRepos?.[0]?.baselineSha).toBe(targetRepos[1]!.baselineSha);
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
+});
+
 it.each(['draft', 'checklist'] as const)('persists approved workspace execution paths from %s', async entry => {
   const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-execution-paths-')));
   const repo = join(workspace, 'wecom-sidebar');
@@ -217,6 +255,16 @@ it.each(['draft', 'checklist'] as const)('persists approved workspace execution 
     const result = await (save.execute as Function)(input, planningExec) as { ref: string };
     return extractChecklistJson(pages.get(result.ref)!)!;
   };
+  if (entry === 'draft') {
+    for (const path of ['C:repo', '\\repo', 'repo\0name']) {
+      await expect(saveWith({ executionDir: path })).rejects.toThrow(/executionDir/);
+    }
+    const sibling = join(workspace, 'other');
+    execFileSync('git', ['clone', '--quiet', '--local', repo, sibling]);
+    await expect(saveWith({ executionDir: sibling })).rejects.toThrow(/executionDir/);
+    const recovered = await saveWith({ path: 'wecom-sidebar', executionDir: '.worktree/retry' });
+    expect(recovered.targetRepos?.[0]).toMatchObject({ path: repo, executionDir: join(workspace, '.worktree/retry') });
+  }
   const relative = await saveWith({ executionDir: '.worktree/dev_123/wecom-sidebar' });
   expect(relative.targetRepos?.[0]?.executionDir).toBe(join(workspace, '.worktree/dev_123/wecom-sidebar'));
   expect(relative.policyCandidate?.repo.executionDir).toBe(join(workspace, '.worktree/dev_123/wecom-sidebar'));

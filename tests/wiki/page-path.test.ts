@@ -1,6 +1,15 @@
 // tests/wiki/page-path.test.ts
 import { describe, it, expect } from 'vitest';
-import { isAllowedWikiPagePath, isAllowedRepoEvidencePagePath, isLearningsPath, buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, assertAllowedWikiPagePath, parseTrustedPlanningKbPageUrl } from '../../src/wiki/page-path.js';
+import { isTemporaryChecklistRef, isAllowedWikiPagePath, isAllowedRepoEvidencePagePath, isLearningsPath, buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, assertAllowedWikiPagePath, parseTrustedPlanningKbPageUrl } from '../../src/wiki/page-path.js';
+
+it('accepts Windows temporary checklist references only directly under their root', () => {
+  const root = 'C:\\Temp\\dsh-swarm-checklists';
+  expect(isTemporaryChecklistRef(root + '\\session-123.md', root)).toBe(true);
+  expect(isTemporaryChecklistRef(root + '/session-123.md', root)).toBe(true);
+  for (const suffix of ['-other/file.md', '\\..\\outside.md', '/nested/file.md', '/file.md:stream']) {
+    expect(isTemporaryChecklistRef(root + suffix, root)).toBe(false);
+  }
+});
 
 describe('page-path whitelist (repoSlug dimension)', () => {
   it('accepts namespaces under projects/<repoSlug>/', () => {

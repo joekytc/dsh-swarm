@@ -7,6 +7,20 @@ import type { RepoBinding } from '../../src/domain/execution-contract.js';
 import { bootstrapDeliveryWorktrees, planWorktreeMoves } from '../../src/services/worktree-bootstrap.js';
 
 const roots: string[] = [];
+
+it('rejects a moved origin baseline then retries without changing the checkout', async () => {
+  const { workspace, repo, sha, binding, worktree } = fixture();
+  const remote = { ...binding, baseBranch: 'origin/master' };
+  git(repo, 'commit', '--allow-empty', '-m', 'local changes');
+  git(repo, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+  await expect(bootstrapDeliveryWorktrees([remote], workspace)).rejects.toThrow(/baseline/);
+  expect(git(repo, 'branch', '--list', 'feat/work')).toBe('');
+  git(repo, 'update-ref', 'refs/remotes/origin/master', sha);
+  await bootstrapDeliveryWorktrees([remote], workspace);
+  expect(git(worktree, 'rev-parse', 'HEAD')).toBe(sha);
+  expect(git(repo, 'branch', '--show-current')).toBe('base');
+  expect(git(repo, 'rev-parse', 'HEAD')).not.toBe(sha);
+});
 const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 function fixture() {
   const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'swarm-bootstrap-test-')));

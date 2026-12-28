@@ -3,7 +3,7 @@ import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { link, lstat, mkdir, open, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import type { ArtifactRef, ContractArtifactStore } from '../domain/execution-contract.js';
 
 function canonical(value: unknown, seen = new Set<object>()): string {
@@ -50,7 +50,7 @@ export class FileContractArtifactStore implements ContractArtifactStore {
   }
   private async safe(path: string): Promise<void> {
     const absolute = resolve(path);
-    const segments = absolute.slice(parse(absolute).root.length).split('/');
+    const segments = absolute.slice(parse(absolute).root.length).split(sep);
     let current = parse(absolute).root;
     for (const segment of segments) {
       current = join(current, segment);
@@ -60,7 +60,7 @@ export class FileContractArtifactStore implements ContractArtifactStore {
   }
   private async directory(path: string): Promise<void> {
     await this.safe(this.root);
-    const parts = relative(this.root, path).split('/').filter(Boolean);
+    const parts = relative(this.root, path).split(sep).filter(Boolean);
     let current = this.root;
     for (const part of parts) {
       current = join(current, part);

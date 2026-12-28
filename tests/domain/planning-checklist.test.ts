@@ -6,6 +6,34 @@ import {
   FORBIDDEN_SHORTHANDS, type PlanningChecklist,
 } from '../../src/domain/planning-checklist.js';
 
+import { validPlanningScope } from '../../src/domain/planning-journal.js';
+import { isPathInside } from '../../src/domain/path-containment.js';
+import { buildRepoSlug } from '../../src/domain/memory.js';
+
+it.each(['C:\\work\\sample', 'C:/work/sample', '/work/sample'])('accepts rooted delivery paths under %s', root => {
+  const separator = root.includes('\\') ? '\\' : '/';
+  const targetRepos = ['repo-a', 'repo-b'].map((name, index) => ({
+    path: [root, name].join(separator), role: index ? 'additional' : 'primary',
+    executionDir: [root, '.worktree', name].join(separator), baseBranch: 'origin/master',
+    targetBranch: 'feature', baselineSha: 'a'.repeat(40), mergeTarget: null,
+  }));
+  expect(validatePlanningChecklist({ targetRepos }).filter(error => error.includes('must be absolute'))).toEqual([]);
+  for (const repo of targetRepos) {
+    expect(validPlanningScope({ sessionId: 'owner', repoDir: repo.path, baselineSha: repo.baselineSha, targetBranch: 'feature' })).toBe(true);
+    expect(isPathInside(repo.path, root)).toBe(true);
+    expect(buildRepoSlug(repo.path)).toMatch(/^repo-[ab]$/);
+  }
+});
+
+it('rejects ambiguous roots, sibling prefixes and cross-drive traversal', () => {
+  expect(isPathInside('C:\\work\\repo', 'C:/work')).toBe(true);
+  expect(isPathInside('c:\\Work\\repo', 'C:/work')).toBe(true);
+  expect(isPathInside('/Work/repo', '/work')).toBe(false);
+  for (const path of ['C:repo', '\\repo', '/work/repo', 'D:/work/repo', 'C:/work2', 'C:\\work\\..\\outside', 'C:/work/\0']) {
+    expect(isPathInside(path, 'C:/work'), path).toBe(false);
+  }
+});
+
 const base = {
   spec: { problem: 'p', solution: 's', user_stories: ['u1'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
   manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },

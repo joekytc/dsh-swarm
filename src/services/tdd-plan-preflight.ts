@@ -1,3 +1,5 @@
+import { originTrackingRef } from '../domain/branch-name.js';
+import { worktreeGitEnv } from './worktree-binding.js';
 import { execFile } from 'node:child_process';
 import { readFile, readdir } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -128,7 +130,7 @@ function normalizeScanRefs(raw: readonly string[]): string[] | null {
     if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return null;
     const normalized = value.trim();
     const path = normalized.split('#', 1)[0]!;
-    if (path.startsWith('/') || path.split('/').includes('..')) return null;
+    if (/^(?:[a-z]:|[\\/])/i.test(path) || path.split(/[\\/]/).includes('..')) return null;
     values.push(normalized);
   }
   return [...new Set(values)].sort();
@@ -322,10 +324,11 @@ async function resolveBaseline(repoDir: string, baseBranch: string | null): Prom
   const dir = repoDir.trim();
   if (!dir) return null;
   const wanted = baseBranch?.trim();
-  const candidates = wanted ? [wanted, `origin/${wanted}`] : ['origin/HEAD', 'HEAD', 'main', 'master'];
+  const tracking = originTrackingRef(wanted);
+  const candidates = tracking ? [tracking] : wanted ? [wanted, `origin/${wanted}`] : ['origin/HEAD', 'HEAD', 'main', 'master'];
   for (const ref of candidates) {
     try {
-      const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { encoding: 'utf8', timeout: 5000 });
+      const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`], { encoding: 'utf8', timeout: 5000, env: worktreeGitEnv() });
       const sha = stdout.trim();
       if (sha) return { ref, sha };
     } catch { /* Try the next read-only baseline candidate. */ }

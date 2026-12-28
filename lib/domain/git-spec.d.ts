@@ -11,6 +11,8 @@ export interface GitInvocation {
     args: string[];
     prefix: string[];
     config: string[];
+    chdirs: string[];
+    dangerConfig: boolean;
 }
 export interface GitVerdict {
     cls: GitClass;
@@ -18,6 +20,10 @@ export interface GitVerdict {
     writeOutput: boolean;
     detail?: string;
 }
+/** Parse global options of an argv beginning with git into verb, subcommand args and `-C` directories. */
+export declare function parseGitInvocation(argv: string[]): GitInvocation;
+/** Positional path/commit-ish arguments of `worktree add`; null when options are unknown or incomplete. */
+export declare function worktreeAddPaths(worktreeArgs: readonly string[]): string[] | null;
 /** Parse an argv (already word-expanded) beginning with git and classify it. */
 export declare function classifyGitInvocation(argv: string[], opts?: {
     allowWorktreeAdd?: boolean;

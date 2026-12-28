@@ -34,6 +34,7 @@ export declare function canonicalizeAuthorizationPath(input: string): string;
 export declare function classifyPathContainment(child: string, parent: string): PathContainment;
 /** 判断 child 是否位于 parent 目录内（含等于）；无法规范化时 fail-closed。 */
 export declare function isPathInside(child: string, parent: string): boolean;
+export declare function pathsOverlap(left: string, right: string): boolean;
 /**
  * The ordered repository directories approved for a chain. In V2 the only
  * authority is the active policy binding list; the file-prefetch attachments

@@ -35,4 +35,6 @@ export interface ShellGuardVerdict {
     detail?: string;
 }
 export declare function evaluateShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict;
-export declare function evaluateInlineScript(code: string, policy: ShellGuardPolicy): ShellGuardVerdict;
+export declare function evaluateInlineScript(code: string, policy: ShellGuardPolicy, opts?: {
+    slashComments?: boolean;
+}): ShellGuardVerdict;

@@ -1,3 +1,4 @@
+import { isAbsoluteLocalPath, lexicalCanonicalizePath, localPathComparisonKey, localPathSegments } from './path-containment.js';
 import { canonicalDigest, validateBranchSemantics } from './execution-contract.js';
 import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, Ref, RiskInput, PtDecision, RiskKey, RepoBinding } from './execution-contract.js';
 
@@ -28,7 +29,7 @@ const list = (check: Check): Check => withPath(
 const strings = list(text);
 const relative: Check = value => text(value) && typeof value === 'string' && !value.startsWith('/') && !value.includes('\\') && !/^[a-zA-Z]:/.test(value) && value.split('/').every(part => part !== '..' && part !== '');
 const file: Check = value => relative(value) && value !== '.' && typeof value === 'string' && !value.split('/').includes('.');
-const absolute: Check = value => text(value) && typeof value === 'string' && value.startsWith('/');
+const absolute: Check = value => text(value) && isAbsoluteLocalPath(value);
 const executionMode: Check = value => value === 'checkout' || value === 'in-repo-worktree';
 // Evidence-style refs (`spec:…`, `policy:…`, `sc_2_mx…:testing`, `… sha256:…`) name a
 // fact, not a file. A ref that carries whitespace is prose, never a path. Both are
@@ -43,7 +44,7 @@ const executionSourceWhitespace = /\s/;
 // repoDir of the item's approved repository binding.
 function repoSourcePrefix(repoDir: string | undefined): string | null {
   if (!repoDir) return null;
-  const trimmed = repoDir.replace(/\/+$/, '');
+  const trimmed = localPathSegments(repoDir).replace(/\/+$/, '');
   const name = trimmed.slice(trimmed.lastIndexOf('/') + 1);
   return name && name !== '.' && name !== '..' ? name + '/' : null;
 }
@@ -222,8 +223,9 @@ export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
   const seenRepos = new Set<string>();
   let duplicateIndex = -1;
   for (const [index, repo] of allBindings.entries()) {
-    if (duplicateIndex === -1 && seenRepos.has(repo.repoDir)) duplicateIndex = index;
-    seenRepos.add(repo.repoDir);
+    const repoKey = localPathComparisonKey(repo.repoDir);
+    if (duplicateIndex === -1 && seenRepos.has(repoKey)) duplicateIndex = index;
+    seenRepos.add(repoKey);
     const path = index === 0 ? 'repo' : `additionalRepos[${index - 1}]`;
     const issue = validateBranchSemantics(repo);
     if (issue) return { ok: false, kind: 'correctable', code: issue.code, paths: [path], evidenceRefs: [], nextAction: issue.nextAction };
@@ -379,12 +381,7 @@ export function greenSelectionIssue(items: PlanBody['items'], policy?: PolicyBod
 }
 
 function executionDirectory(worktreeDir: string, cwd: string): string {
- const parts: string[] = [];
- for (const part of `${worktreeDir}/${cwd}`.split('/')) {
-  if (part === '..') parts.pop();
-  else if (part !== '' && part !== '.') parts.push(part);
- }
- return '/' + parts.join('/');
+ return lexicalCanonicalizePath(`${worktreeDir}/${cwd}`);
 }
 const sameRef = (left: Ref, right: Ref) => left.id === right.id && left.revision === right.revision && left.digest === right.digest;
 export function resolveContract(index: ContractIndex, chainId: string): OperationResult<ResolvedContract> {
@@ -563,7 +560,7 @@ export function evidenceApplicability(run: RunRecord, current: ResolvedContract,
  if (run.chainId !== current.chainId || !current.plan || !sameRef(run.policyRef, current.policy.ref) || !sameRef(run.planRef, current.plan.ref)) return 'stale';
  const item = current.plan.body.items.find(value => value.id === run.itemId);
  if (!item || canonicalDigest(item.obligationIds) !== canonicalDigest(run.obligationIds)) return 'stale';
- if (!relative(item.cwd) || executionDirectory(code.worktreeDir, item.cwd) !== run.cwd) return 'stale';
+ if (!relative(item.cwd) || executionDirectory(code.worktreeDir, item.cwd) !== localPathSegments(run.cwd)) return 'stale';
  const dynamic = item.argv.some(arg => arg === '{testFile}' || arg === '{testFiles}');
  if (!dynamic && !approvedArgvForms(item, current.policy.body).some(form => canonicalDigest(form) === canonicalDigest(run.argv))) return 'stale';
  if (run.before.inputDigest !== run.after.inputDigest || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return 'stale';

@@ -1,7 +1,6 @@
 import { canonicalDigest, type ArtifactRef } from './execution-contract.js';
 import { v2AcceptanceRequestId, type V2AcceptanceRequestBinding, type V2ChainAcceptanceReceipt } from './execution-contract-version.js';
-import { isAbsolute, normalize } from 'node:path';
-import { isPathInside } from './path-containment.js';
+import { isAbsoluteLocalPath, isPathInside, lexicalCanonicalizePath, localPathSegments } from './path-containment.js';
 
 export interface PlanningFactsScope {
   sessionId: string;
@@ -63,7 +62,7 @@ const text = (raw: unknown): raw is string => typeof raw === 'string' && raw.tri
 const hash = (raw: unknown): raw is string => typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw);
 export function validPlanningScope(raw: unknown): raw is PlanningScope {
   return exact(raw, ['sessionId', 'repoDir', 'targetBranch', 'baselineSha']) && text(raw.sessionId)
-    && raw.sessionId !== 'session_main' && text(raw.repoDir) && raw.repoDir.startsWith('/')
+    && raw.sessionId !== 'session_main' && text(raw.repoDir) && isAbsoluteLocalPath(raw.repoDir)
     && (raw.targetBranch === null || text(raw.targetBranch)) && (raw.baselineSha === null || text(raw.baselineSha));
 }
 export function validScanRef(raw: unknown): raw is ArtifactRef {
@@ -80,7 +79,8 @@ export function projectPlanningFactsJournal(events: readonly PlanningJournalEven
     const scope = payload?.scope;
     if (event.chainId !== null || event.taskId !== null || event.author !== 'system' || !Number.isFinite(event.at)
       || !exact(scope, ['sessionId', 'repoDir', 'generation']) || !text(scope.sessionId) || scope.sessionId === 'session_main'
-      || !text(scope.generation) || !text(scope.repoDir) || !isAbsolute(scope.repoDir) || normalize(scope.repoDir) !== scope.repoDir) {
+      || !text(scope.generation) || !text(scope.repoDir) || !isAbsoluteLocalPath(scope.repoDir)
+      || lexicalCanonicalizePath(scope.repoDir) !== localPathSegments(scope.repoDir)) {
       throw new Error('[planning-facts-corrupt] Invalid facts event scope');
     }
     if (event.kind === 'planning/facts-begun') {
@@ -107,7 +107,7 @@ export function planningScopeKey(scope: PlanningScope): string {
 
 function validV2AcceptanceBinding(raw: unknown): raw is V2AcceptanceRequestBinding {
   if (!exact(raw, ['sessionId', 'repoDir', 'workspaceDir', 'checklistIdentity', 'requestText', 'policyRef', 'policyDigest', 'approvalDigest', 'artifactIdentity'])
-    || !text(raw.sessionId) || !text(raw.repoDir) || !raw.repoDir.startsWith('/')
+    || !text(raw.sessionId) || !text(raw.repoDir) || !isAbsoluteLocalPath(raw.repoDir)
     || !text(raw.workspaceDir) || !isPathInside(raw.repoDir, raw.workspaceDir)
     || !exact(raw.checklistIdentity, ['ref', 'digest']) || !text(raw.checklistIdentity.ref) || !hash(raw.checklistIdentity.digest)
     || typeof raw.requestText !== 'string' || !exact(raw.policyRef, ['id', 'revision', 'digest'])

@@ -7,7 +7,7 @@
  */
 
 export type GitClass = 'read' | 'mutate' | 'unknown';
-export interface GitInvocation { verb: string | null; args: string[]; prefix: string[]; config: string[]; }
+export interface GitInvocation { verb: string | null; args: string[]; prefix: string[]; config: string[]; chdirs: string[]; dangerConfig: boolean; }
 export interface GitVerdict { cls: GitClass; verb: string | null; writeOutput: boolean; detail?: string; }
 
 const READ_VERBS = new Set([
@@ -105,25 +105,54 @@ function hasWriteOutputOption(verb: string, args: string[]): boolean {
   return args.some((a) => a === '--output' || a.startsWith('--output=') || a === '-o' || (a.startsWith('-o') && a.length > 2));
 }
 
-/** Parse an argv (already word-expanded) beginning with git and classify it. */
-export function classifyGitInvocation(argv: string[], opts: { allowWorktreeAdd?: boolean; reviewOnly?: boolean } = {}): GitVerdict {
-  if (!argv.length) return { cls: 'unknown', verb: null, writeOutput: false, detail: 'empty git invocation' };
-  let i = 1; const config: string[] = [];
+/** Parse global options of an argv beginning with git into verb, subcommand args and `-C` directories. */
+export function parseGitInvocation(argv: string[]): GitInvocation {
+  let i = 1; const config: string[] = []; const chdirs: string[] = []; const prefix: string[] = [];
   let dangerConfig = false;
   while (i < argv.length) {
     const a = argv[i]!;
     if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') {
       const value = argv[i + 1] ?? '';
+      if (a === '-C') chdirs.push(value);
       if (a === '-c') { config.push(value); if (/^\s*alias\./i.test(value) || (/core\.fsmonitor/i.test(value) && !/=(?:false|0)\s*$/i.test(value))) dangerConfig = true; }
-      i += 2; continue;
+      prefix.push(a, value); i += 2; continue;
     }
-    if (a.startsWith('--git-dir=') || a.startsWith('--work-tree=') || a.startsWith('--namespace=')) { i++; continue; }
-    if (a === '--no-pager' || a === '-p' || a === '-v' || a === '--bare' || a === '--literal-pathspecs' || a === '--no-replace-objects') { i++; continue; }
+    if (a.startsWith('-C') && a.length > 2) { chdirs.push(a.slice(2)); prefix.push(a); i++; continue; }
+    if (a.startsWith('--git-dir=') || a.startsWith('--work-tree=') || a.startsWith('--namespace=')) { prefix.push(a); i++; continue; }
+    if (a === '--no-pager' || a === '-p' || a === '-v' || a === '--bare' || a === '--literal-pathspecs' || a === '--no-replace-objects') { prefix.push(a); i++; continue; }
     break;
   }
   const verb = argv[i] ?? null;
+  return { verb, args: verb ? argv.slice(i + 1) : [], prefix, config, chdirs, dangerConfig };
+}
+
+/** Positional path/commit-ish arguments of `worktree add`; null when options are unknown or incomplete. */
+export function worktreeAddPaths(worktreeArgs: readonly string[]): string[] | null {
+  if (worktreeArgs[0] !== 'add') return null;
+  const valueOpts = new Set(['-b', '-B', '--reason']);
+  const flagOpts = new Set(['-f', '--force', '--detach', '--checkout', '--no-checkout', '--lock', '--quiet', '--orphan', '--guess-remote', '--no-guess-remote', '--track', '--no-track', '--verbose']);
+  const positions: string[] = [];
+  for (let i = 1; i < worktreeArgs.length; i++) {
+    const token = worktreeArgs[i]!;
+    if (token === '--') { positions.push(...worktreeArgs.slice(i + 1)); break; }
+    if (token.startsWith('-') && token !== '-') {
+      if (valueOpts.has(token)) {
+        if (i + 1 >= worktreeArgs.length) return null;
+        i++; continue;
+      }
+      if (flagOpts.has(token) || token.startsWith('--reason=')) continue;
+      return null;
+    }
+    positions.push(token);
+  }
+  return positions;
+}
+
+/** Parse an argv (already word-expanded) beginning with git and classify it. */
+export function classifyGitInvocation(argv: string[], opts: { allowWorktreeAdd?: boolean; reviewOnly?: boolean } = {}): GitVerdict {
+  if (!argv.length) return { cls: 'unknown', verb: null, writeOutput: false, detail: 'empty git invocation' };
+  const { verb, args: rest, dangerConfig } = parseGitInvocation(argv);
   if (!verb) return { cls: 'unknown', verb: null, writeOutput: false, detail: 'git without verb' };
-  const rest = argv.slice(i + 1);
   if (dangerConfig) return { cls: 'mutate', verb, writeOutput: false, detail: 'git config side effect' };
   if (hasWriteOutputOption(verb, rest)) return { cls: 'mutate', verb, writeOutput: true };
   // Bare branch switches and network operations are reserved for exploratory sessions.

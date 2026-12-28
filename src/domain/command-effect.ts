@@ -8,7 +8,7 @@
  */
 
 import { CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from './write-markers.js';
-import { classifyGitInvocation } from './git-spec.js';
+import { classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
 import { expandWord, parseShellProgram, type ShellWord } from './shell-ir.js';
 
 export type ShellWriteScope = 'strict' | 'repo-code';
@@ -46,7 +46,22 @@ const PACKAGE_MUTATION = /^(?:pnpm|npm|yarn|bun)$/;
 const PACKAGE_MUTATION_SUBCOMMANDS = new Set(['add', 'install', 'i', 'remove', 'uninstall', 'update', 'link']);
 function baseName(value: string): string { return value.slice(value.lastIndexOf('/') + 1); }
 
+function isDrivePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value);
+}
+
 function normalizeAbsolute(path: string): string {
+  if (isDrivePath(path)) {
+    const normalized = path.replace(/\\/g, '/');
+    const prefix = normalized.slice(0, 2);
+    const out: string[] = [];
+    for (const part of normalized.slice(2).split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') { if (out.length && out[out.length - 1] !== '..') out.pop(); continue; }
+      out.push(part);
+    }
+    return prefix + '/' + out.join('/');
+  }
   const absolute = path.startsWith('/');
   const out: string[] = [];
   for (const part of path.split('/')) {
@@ -58,41 +73,48 @@ function normalizeAbsolute(path: string): string {
 }
 
 function resolvePath(cwd: string, target: string): string {
+  if (isDrivePath(target)) return normalizeAbsolute(target);
   if (target.startsWith('/')) return normalizeAbsolute(target);
+  if (isDrivePath(cwd)) return normalizeAbsolute(cwd.replace(/\\/g, '/').replace(/\/+$/, '') + '/' + target.replace(/\\/g, '/'));
   return normalizeAbsolute(cwd.replace(/\/+$/, '') + '/' + target);
 }
 
+function isWithinRoot(resolved: string, root: string, allowEqual = true): boolean {
+  const cleanRoot = root.replace(/\/+$/, '');
+  if (!cleanRoot) return false;
+  if (cleanRoot === '/') return resolved.startsWith('/');
+  const win = isDrivePath(cleanRoot) || isDrivePath(resolved);
+  const left = win ? resolved.toLowerCase() : resolved;
+  const right = win ? cleanRoot.toLowerCase() : cleanRoot;
+  return (allowEqual && left === right) || left.startsWith(right + '/');
+}
+
 function checkWriteTarget(target: string, policy: ShellGuardPolicy, cwd: string = policy.cwd): ShellGuardVerdict | null {
-  if (!target.trim() || /[$`]|^~|[<>]\(/.test(target) || (!target.startsWith('/') && !cwd)) {
+  if (!target.trim() || /[$`]|^~|[<>]\(/.test(target) || (!target.startsWith('/') && !isDrivePath(target) && !cwd)) {
     return deny('write-unknown', 'unresolved write target');
   }
   if (policy.canWriteTarget) return policy.canWriteTarget(target, cwd) ? null : deny('write', target);
   const resolved = resolvePath(cwd, target);
   const roots = [policy.repoRoot, ...(policy.repoRoots ?? [])].filter(Boolean).map(normalizeAbsolute);
-  const protectedPath = !roots.length || roots.some(root => root === '/' || resolved === root || resolved.startsWith(root + '/'));
+  const protectedPath = !roots.length || roots.some(root => isWithinRoot(resolved, root));
   return policy.writeScope === 'strict' || protectedPath || CODE_FILE_RE.test(resolved) ? deny('write', target) : null;
 }
 
 function worktreeAddAllowed(argv: string[], ctx: CheckContext): boolean {
   const { policy } = ctx;
-  if (!ctx.cwd || !policy.repoRoot || policy.repoRoot === '/' || argv[1] !== 'worktree' || argv[2] !== 'add') return false;
-  const rest = argv.slice(3);
-  const valueOpts = new Set(['-b', '-B', '--reason']);
-  const flagOpts = new Set(['-f', '--force', '--detach', '--checkout', '--no-checkout', '--lock', '--quiet', '--orphan', '--guess-remote', '--no-guess-remote', '--track', '--no-track', '--verbose']);
-  const positions: string[] = [];
-  for (let i = 0; i < rest.length; i++) {
-    const token = rest[i]!;
-    if (token.startsWith('-') && token !== '-') {
-      if (valueOpts.has(token)) { i += 1; continue; }
-      if (flagOpts.has(token)) continue;
-      if (token.startsWith('--reason=')) continue;
-      return false;
-    }
-    positions.push(token);
+  if (!ctx.cwd || !policy.repoRoot || policy.repoRoot === '/') return false;
+  const parsed = parseGitInvocation(argv);
+  const positions = worktreeAddPaths(parsed.args);
+  if (!positions || !positions.length) return false;
+  let baseCwd = ctx.cwd;
+  for (const dir of parsed.chdirs) {
+    if (!dir || /[~$]/.test(dir)) return false;
+    baseCwd = resolvePath(baseCwd, dir);
   }
-  if (!positions.length) return false;
   const root = normalizeAbsolute(policy.repoRoot).replace(/\/+$/, '');
-  return positions.every(p => !/^[~$]/.test(p) && resolvePath(ctx.cwd, p).startsWith(root + '/'));
+  const normalizedBase = normalizeAbsolute(baseCwd).replace(/\/+$/, '');
+  if (!isWithinRoot(normalizedBase, root)) return false;
+  return positions.every(p => !/^[~$]/.test(p) && isWithinRoot(resolvePath(baseCwd, p), root, false));
 }
 
 interface CheckContext { policy: ShellGuardPolicy; cwd: string; vars: Map<string, string>; depth: number; }
@@ -193,7 +215,7 @@ function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]
     const codeIndex = argv.findIndex((a) => a === '-e' || a === '-c' || a === '-pe' || a === '-ne' || a === '--eval' || (head === 'node' && (a === '-p' || a === '--print')));
     const code = codeIndex >= 0 ? argv[codeIndex + 1] ?? '' : (heredocs[0] ?? '');
     if (code) {
-      const effect = checkInlineCode(code, ctx);
+      const effect = checkInlineCode(code, ctx, { slashComments: head === 'node' || head === 'php' });
       if (effect) return effect;
       if (ctx.policy.interpreterInlineIsWrite) return deny('write', 'interpreter inline invocation');
       return null;
@@ -224,14 +246,71 @@ function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]
   return null;
 }
 
+/** Mask string literals without letting comments, apostrophes or unterminated quotes swallow code. */
+function maskInlineLiterals(code: string, literals: Map<string, string>, opts: { slashComments?: boolean } = {}): string {
+  const slashComments = opts.slashComments ?? true;
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i]!;
+    const prev = i > 0 ? code[i - 1]! : '\n';
+    if ((ch === '#' && (i === 0 || /\s/.test(prev) || prev === ';')) || (slashComments && ch === '/' && code[i + 1] === '/' && (i === 0 || /[\s;({]/.test(prev)))) {
+      while (i < code.length && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const start = i;
+      if (ch !== '`' && code[i + 1] === ch && code[i + 2] === ch) {
+        let k = i + 3;
+        let content = '';
+        let closed = false;
+        while (k < code.length) {
+          if (code[k] === '\\' && k + 1 < code.length) { content += code[k]! + code[k + 1]!; k += 2; continue; }
+          if (code[k] === ch && code[k + 1] === ch && code[k + 2] === ch) { closed = true; k += 3; break; }
+          content += code[k]; k++;
+        }
+        if (closed) {
+          const key = '@' + start;
+          literals.set(key, content);
+          out += key;
+          i = k;
+          continue;
+        }
+        out += code.slice(start, k);
+        i = k;
+        continue;
+      }
+      let k = i + 1;
+      let content = '';
+      let closed = false;
+      while (k < code.length) {
+        const c = code[k]!;
+        if (c === '\n' && ch !== '`') break;
+        if (c === '\\' && k + 1 < code.length) { content += code[k]! + code[k + 1]!; k += 2; continue; }
+        if (c === ch) { closed = true; k++; break; }
+        content += c; k++;
+      }
+      if (closed) {
+        const key = '@' + start;
+        literals.set(key, content);
+        out += key;
+        i = k;
+        continue;
+      }
+      out += code.slice(start, k);
+      i = k;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 /** Keep string contents out of API matching. Restore only literal arguments to executable calls. */
-function checkInlineCode(code: string, ctx: CheckContext): ShellGuardVerdict | null {
+function checkInlineCode(code: string, ctx: CheckContext, opts: { slashComments?: boolean } = {}): ShellGuardVerdict | null {
   const literals = new Map<string, string>();
-  const masked = code.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, (text, _q, offset) => {
-    const key = '@' + offset;
-    literals.set(key, text.slice(1, -1));
-    return key;
-  });
+  const masked = maskInlineLiterals(code, literals, opts);
   const nested = { ...ctx, vars: new Map(ctx.vars), depth: ctx.depth + 1 };
   for (const call of masked.matchAll(/\btools\.(\w+)\s*\(\s*([^)]*)/g)) {
     const name = call[1]!;
@@ -311,7 +390,7 @@ function checkGit(argv: string[], ctx: CheckContext, dynamicFlags: boolean[] = [
   });
   if (verdict.writeOutput) return deny('git-output', 'git output option');
   if (verdict.cls !== 'read') return deny('git', 'git ' + (verdict.verb ?? '?') + ' is not read-only');
-  if (verdict.verb === 'worktree' && argv.includes('add')) {
+  if (verdict.verb === 'worktree' && parseGitInvocation(argv).args[0] === 'add') {
     if (dynamicFlags.some(Boolean) || !(policy.planWorktreeAdd || worktreeAddAllowed(argv, ctx))) {
       return deny('write', 'worktree add outside workspace');
     }
@@ -361,6 +440,6 @@ function checkInPlaceEditor(head: string, argv: string[], ctx: CheckContext): Sh
 export function evaluateShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict {
   return checkProgram(command, { policy, cwd: policy.cwd, vars: new Map(), depth: 0 });
 }
-export function evaluateInlineScript(code: string, policy: ShellGuardPolicy): ShellGuardVerdict {
-  return checkInlineCode(code, { policy, cwd: policy.cwd, vars: new Map(), depth: 0 }) ?? ALLOW;
+export function evaluateInlineScript(code: string, policy: ShellGuardPolicy, opts: { slashComments?: boolean } = {}): ShellGuardVerdict {
+  return checkInlineCode(code, { policy, cwd: policy.cwd, vars: new Map(), depth: 0 }, opts) ?? ALLOW;
 }

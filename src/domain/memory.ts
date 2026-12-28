@@ -1,4 +1,5 @@
 // src/domain/memory.ts
+import { localPathSegments } from './path-containment.js';
 // 记忆层领域纯函数（无 @deepseek-ai/* import）：learnings 数据模型 + 索引块 + 加权排序 + repoSlug。
 import { resolveApprovedRepoBindings } from './contract-policy.js';
 import type { BoardState } from './types.js';
@@ -86,7 +87,7 @@ export function weightedRank<T>(items: T[], scoreOf: (t: T) => number, timeOf: (
 }
 
 export function buildRepoSlug(workspaceDir: string): string {
-  const base = workspaceDir.replace(/\/+$/, '').split('/').pop() ?? '';
+  const base = localPathSegments(workspaceDir).replace(/\/+$/, '').split('/').pop() ?? '';
   return buildChecklistSlug(base);
 }
 
