@@ -302,6 +302,22 @@ describe('contract tools', () => {
     }
   });
 
+  it('directs D to persisted assessments instead of repeating a forbidden output read', async () => {
+    const f = await fixture();
+    try {
+      const { run } = await seedContractWithRun(f);
+      const inspect = readContractTool(buildContractTools({
+        kanban: f.service, getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        readRunOutput: async () => { throw new Error('permission denied'); },
+        verifyDItems: vi.fn(),
+      }));
+      expect(await callTool(inspect, {}, f.agent)).toMatchObject({ nextAction: expect.stringContaining('assessments') });
+      const rejected = await callTool(inspect, { runId: run.id, stream: 'stdout' }, f.agent);
+      expect(rejected).toMatchObject({ ok: false, code: 'run-output-unavailable', nextAction: expect.stringContaining('assessments') });
+      expect(JSON.stringify(rejected)).not.toContain('Retry only the read');
+    } finally { f.dispose(); }
+  });
+
   it('reads the whole execution contract when the read tool is called with empty arguments', async () => {
     const f = await fixture();
     try {

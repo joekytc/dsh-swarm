@@ -1,4 +1,5 @@
 import type { KanbanService } from '../domain/kanban-service.js';
+import { reconcileOrphanRunningTasks } from './reconcile.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 
 /** 心跳超时回收。
@@ -17,11 +18,13 @@ export class Watchdog {
   private readonly kanban: KanbanService;
   private readonly cfg: { staleTimeoutSeconds: number; maxRetries: number };
   private readonly agents?: unknown;
+  private readonly logFile?: string;
   constructor(
     kanban: KanbanService,
     cfg: { staleTimeoutSeconds: number; maxRetries: number },
     agents?: unknown,
-  ) { this.kanban = kanban; this.cfg = cfg; this.agents = agents; }
+    logFile?: string,
+  ) { this.kanban = kanban; this.cfg = cfg; this.agents = agents; this.logFile = logFile; }
 
   async tick(now = Date.now()): Promise<void> {
     const state = await this.kanban.snapshot();
@@ -49,6 +52,10 @@ export class Watchdog {
           runtimeTargetKey(value.identity.target) === runtimeTargetKey(target)
           && value.identity.roundId === current?.roundId && value.identity.attemptId === current?.attemptId);
         if (attempt && !active) continue;
+        if (this.logFile && active?.status === 'active') {
+          await reconcileOrphanRunningTasks(this.kanban, [t], this.logFile, this.agents);
+          continue;
+        }
         if (active && active.identity.sessionId === (t.resumeSessionId ?? t.sessionId)) {
           // The running attempt owns the Host agent. We cannot prove it is
           // stale from the card heartbeat alone; leave the live owner to the

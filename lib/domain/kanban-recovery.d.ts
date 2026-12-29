@@ -16,6 +16,7 @@ export interface Recovery {
     retryWhen: string;
     doNot: string;
 }
+export declare function pendingPlanPublication(state: BoardState, taskId: string): import("./execution-contract.js").PendingPublicationRecord | undefined;
 /** A destination is an output, never an input binding on a first publication. */
 export declare function publicationAction(state: BoardState, task: Task): string;
 export declare function completionAction(code: string, fields: readonly string[]): string;

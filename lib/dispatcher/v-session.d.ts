@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { UserMessage } from '@deepseek-ai/dsh-session';
+import { type UserMessage } from '@deepseek-ai/dsh-session';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState } from '../domain/types.js';
 import type { ConfigProvider } from '../services/config-provider.js';

@@ -3880,6 +3880,25 @@ export class KanbanService {
 
   /** 链级停滞终态（防线A，看门狗/V stall 超限专用机械记账）：executing → blocked。
    *  非 executing 调用即抛（fail-closed）；人工恢复=reopenChain（blocked 的唯一出边是 chain/reopened）。 */
+  async blockStalledPhase(chainId: string, observed: BoardState, reason: string, anchorId?: string): Promise<boolean> {
+    const lastSeq = observed.events.findLast(event => event.chainId === chainId)?.seq;
+    const emitted = await this.emitBatch(state => {
+      if (lastSeq === undefined || state.chains.get(chainId)?.status !== 'executing'
+        || state.events.findLast(event => event.chainId === chainId)?.seq !== lastSeq) return null;
+      const events: Omit<KanbanEvent, 'seq'>[] = [];
+      const at = Date.now();
+      if (anchorId && state.tasks.get(anchorId)?.chainId === chainId
+        && !state.events.some(event => event.taskId === anchorId && event.kind === 'task/commented'
+          && String(event.payload['body'] ?? '').startsWith('[create-failed]'))) {
+        const body = reason.startsWith('[create-failed]') ? reason : '[create-failed] ' + reason;
+        events.push({ chainId, taskId: anchorId, kind: 'task/commented', payload: { body }, author: 'system', at });
+      }
+      events.push({ chainId, taskId: null, kind: 'chain/blocked', payload: { reason }, author: 'system', at });
+      return events;
+    });
+    return emitted !== null;
+  }
+
   async blockChain(chainId: string, reason: string): Promise<void> {
     const chain = this.state.chains.get(chainId);
     if (!chain) throw new Error('unknown chain: ' + chainId);
@@ -6005,6 +6024,10 @@ export class KanbanService {
       skeleton,
       bindings: view.bindings,
       systemFacts: {
+        ...(view.role === 'p' ? {
+          runnerConstraints: context.runnerConstraints ?? [],
+          planGuidance: 'Use skeleton as metadata. Do not copy systemFacts or policyRef. For each runnerConstraints entry fill execution_plan.constraintEvidence with its zero-based constraintIndex, real sourceRefs and explanation.',
+        } : {}),
         policyRef: view.deliveryContext.currentPolicy?.ref ?? active?.policyRef ?? null,
         planRef: view.deliveryContext.currentTarget?.planRef ?? active?.planRef ?? null,
         currentTarget: view.deliveryContext.currentTarget ?? null,

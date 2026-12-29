@@ -128,6 +128,8 @@ describe('D multi-repository delivery contract', () => {
 
   it('exposes conditional multi-repo fields in the descriptor and example without a fake copyable payload', () => {
     const multi = describeRoleDelivery('d', context('d'));
+    const skeleton = buildDeliverySkeleton('d', context('d'), multi);
+    expect(JSON.stringify(skeleton)).not.toContain('greenRunRef');
     expect(JSON.stringify(multi.schema)).toContain('additional_deliveries');
     expect(multi.schema.required).toContain('additional_deliveries');
     expect(buildDeliverySkeleton('d', context('d'), multi).additional_deliveries).toMatchObject([

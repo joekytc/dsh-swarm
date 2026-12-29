@@ -5,6 +5,10 @@ import type { ContractIndex } from './execution-contract.js';
 
 export type ReviewDeliveryTarget = Readonly<{ commit: string; worktree: string; branch: string }>;
 
+export function reviewOutputRestricted(item: { verificationType?: 'test' | 'command' } | undefined): boolean {
+  return item?.verificationType === 'test';
+}
+
 function reviewDeliveryRecord(
   metadata: Record<string, unknown> | undefined,
   repoIndex: number,

@@ -6,6 +6,9 @@ export type ReviewDeliveryTarget = Readonly<{
     worktree: string;
     branch: string;
 }>;
+export declare function reviewOutputRestricted(item: {
+    verificationType?: 'test' | 'command';
+} | undefined): boolean;
 export declare function reviewDeliveryCommit(metadata: Record<string, unknown> | undefined, repoIndex: number): string | null;
 /** Resolve one repository's complete delivered checkout from the canonical D handoff. */
 export declare function reviewDeliveryTarget(metadata: Record<string, unknown> | undefined, repoIndex: number): ReviewDeliveryTarget | null;

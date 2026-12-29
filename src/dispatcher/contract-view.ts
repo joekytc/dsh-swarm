@@ -10,6 +10,7 @@ import {
   currentReviewDeliveryCommit,
   latestGreenEvidence,
   reviewDeliveryTarget,
+  reviewOutputRestricted,
   selectCurrentReviewEvidence,
 } from '../domain/current-review-evidence.js';
 import type {
@@ -234,6 +235,7 @@ function developerExecutionEntries(contracts: ContractIndex, task: Task, policyR
     record.chainId === task.chainId && record.taskId === task.id
     && canonicalDigest(record.policyRef) === policyDigest && canonicalDigest(record.planRef) === planDigest);
   const pendingItems = new Set<string>();
+  let verificationHint = 'kanban_verify 验证，完成自动绑定 greenRunRef。';
   const entries = unresolved.map(pending => {
     const { requestId, itemId } = pending.request.request;
     pendingItems.add(itemId);
@@ -252,7 +254,8 @@ function developerExecutionEntries(contracts: ContractIndex, task: Task, policyR
     const evidence = latest.get(item.id);
     const label = `GREEN item=${item.id}`;
     if (!evidence) {
-      entries.push(entry(`green:${item.id}`, `${label} status=missing；按采纳计划取得系统验证记录。`, [`plan:${planRef.id}`], 'system'));
+      entries.push(entry(`green:${item.id}`, `${label} status=missing ${verificationHint}`.trim(), [`plan:${planRef.id}`], 'system'));
+      verificationHint = '';
       continue;
     }
     const { run, assessment, stale } = evidence;
@@ -463,6 +466,7 @@ function deliveryContext(
   const base: RoleDeliveryContext = {
     phase: role,
     items: resolved.value.plan?.body.items ?? [],
+    ...(role === 'p' ? { runnerConstraints: resolved.value.policy.body.runnerConstraints } : {}),
     featurePushRequired: resolved.value.policy.body.featurePushRequired,
     ...(fallbackRequired ? { fallbackEvidenceRequired: true as const } : {}),
     ...multiRepoContextFields(resolved.value.policy.body, state, task),
@@ -816,7 +820,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       // Project methods retain exact argument boundaries for independent audit.
       const command = methodSourceRef ? 'argv=' + JSON.stringify(run.argv)
         : run.argv.map(arg => /^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
-      const logs = item?.verificationType === 'test'
+      const logs = reviewOutputRestricted(item)
         ? 'test 日志受限，仅核验记录，勿读文件'
         : '仅用 kanban_get_execution_contract(runId,stream=上列之一)';
       const review = assessment?.category === 'command-completed'
@@ -1053,7 +1057,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         `policy:${resolved.value.policy.ref.id}`,
         role === 'pt'
           ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`
-          : role === 'd' || role === 'dt'
+          : role === 'p' || role === 'd' || role === 'dt'
             ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}\n${policyTargetSummary(resolved.value.policy.body)}`
             : `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`,
         resolved.value.policy.sourceRefs,

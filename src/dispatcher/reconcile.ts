@@ -1,8 +1,24 @@
 import { logToFile } from './dispatcher-log.js';
+import { dirname, join } from 'node:path';
+import { acquireCreationAdmission } from './session-admission.js';
 import { readBoardSnapshot, type KanbanService } from '../domain/kanban-service.js';
 import type { Task } from '../domain/types.js';
 import { randomUUID } from 'node:crypto';
 import { runtimeTargetKey } from '../domain/runtime-execution.js';
+
+export async function withTaskOwnership(logFile: string, taskId: string, operation: () => Promise<void>): Promise<void> {
+  const owner = acquireCreationAdmission(join(dirname(logFile), 'task-runs'), taskId);
+  if (!owner.acquired) {
+    if (owner.reason !== 'busy') logToFile(logFile,
+      '[task-owner] task=' + taskId + ' ownership unavailable: ' + owner.reason + '; check shared storage and session admission before retry');
+    return;
+  }
+  try {
+    if (owner.verify()) await operation();
+  } finally {
+    owner.release();
+  }
+}
 
 /** 启动 reconcile：剔除事件流中已不存在的链的编排 entry（历史残留/外部 purge）。
  *  原地删除并返回被移除的 chainId 列表（调用方负责持久化与日志）。 */
@@ -79,16 +95,25 @@ export async function reconcileOrphanRunningTasks(
     const adoptedV2 = state.chains.get(t.chainId)?.executionContractVersion === 2 && state.runtime.adoptedChains.has(t.chainId);
     try {
       if (adoptedV2) {
-        const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
-        const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
-        const identity = current?.attemptId ? [...state.runtime.attempts.values()].find(attempt =>
-          attempt.identity.attemptId === current.attemptId && attempt.identity.roundId === current.roundId
-          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity ?? null : null;
-        await kanban.interruptRuntime(identity, {
-          id: randomUUID(), identity, target, code: 'host-interrupted', category: 'environment-unavailable',
-          source: 'host', confidence: 'verified', detail: 'runner-interrupted: 进程重启，会话中断；环境恢复后继续原卡。', evidenceRefs: [],
+        await withTaskOwnership(logFile, t.id, async () => {
+          const latest = await kanban.snapshot();
+          const task = latest.tasks.get(t.id);
+          if (task?.status !== 'running' || task.sessionId !== t.sessionId
+            || agentsSvc?.get?.(task.sessionId)) return;
+          const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
+          const key = runtimeTargetKey(target);
+          const current = latest.runtime.currentByTarget.get(key);
+          if (current?.interruptionId || current?.attemptId !== state.runtime.currentByTarget.get(key)?.attemptId) return;
+          const identity = current?.attemptId ? [...latest.runtime.attempts.values()].find(attempt =>
+            attempt.identity.attemptId === current.attemptId && attempt.identity.roundId === current.roundId
+            && runtimeTargetKey(attempt.identity.target) === key)?.identity ?? null : null;
+          if (current?.attemptId && !identity) return;
+          await kanban.interruptRuntime(identity, {
+            id: randomUUID(), identity, target, code: 'host-interrupted', category: 'environment-unavailable',
+            source: 'host', confidence: 'verified', detail: 'runner-interrupted: no active runner owns this task; reconcile host activity before continuing.', evidenceRefs: [],
+          });
+          handled.push(t.id);
         });
-        handled.push(t.id);
         continue;
       }
       await kanban.comment(t.id, '[runner-interrupted] dsh 重启中断会话，置为阻塞以便重派续跑（进度保留，重派将 resume 同会话）', 'system');

@@ -32,7 +32,7 @@ import {
   type Versioned,
 } from '../domain/execution-contract.js';
 import { approvedRepoBindings, commandSelectionFiles, greenSelectionIssue, greenSelectionMode, resolveContract } from '../domain/contract-policy.js';
-import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, reviewOutputRestricted, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
 import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
@@ -343,8 +343,8 @@ export class KanbanProvider extends Service {
         const run = state.contracts?.runs.get(runId);
         if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.chainId !== run?.chainId
           || run.taskId !== task.parents[0]) throw new Error('run is not bound to this DT review');
-        if (state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
-          ?.body.items.find(item => item.id === run.itemId)?.verificationType === 'test') {
+        if (reviewOutputRestricted(state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
+          ?.body.items.find(item => item.id === run.itemId))) {
           throw new Error('run output is not bound to an explicitly approved command item');
         }
         return artifacts.readOutput(runId, stream, ref);
@@ -457,12 +457,14 @@ export class KanbanProvider extends Service {
         items,
         remainingItemIds,
         completeEligible: false,
-        nextAction: remainingItemIds.length > 0
-          ? `Verify all remaining automated items before completion: ${remainingItemIds.join(', ')}`
-          : 'Fix true-test-failure items, then call kanban_verify again only for failed or unknown items; call kanban_complete only after every automated item is satisfied',
+        nextAction: [
+          incomplete.length ? `Unresolved in this request: ${paths.slice(0, incomplete.length).join(', ')}. Check each assessment or reason.nextAction before retrying.` : '',
+          remainingItemIds.length ? `Outside this request: ${remainingItemIds.join(', ')}. Check existing evidence first.` : '',
+          'Use kanban_verify for the full automated selection once unresolved causes are fixed; current evidence is rechecked for reuse. Do not complete until all items are satisfied.',
+        ].filter(Boolean).join(' '),
       } as unknown as import('@deepseek-ai/dsh-util-values').JsonValue;
     }
-    return { ok: true, items, remainingItemIds: [], completeEligible: true, nextAction: 'All automated items are satisfied. Attach returned runId values as greenRunRef and call kanban_complete.' };
+    return { ok: true, items, remainingItemIds: [], completeEligible: true, nextAction: 'All automated items are satisfied. Call kanban_complete; it binds verified greenRunRef values automatically.' };
   }
 
   /**

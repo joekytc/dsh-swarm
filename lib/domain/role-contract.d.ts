@@ -179,6 +179,7 @@ export interface RoleDeliveryCurrentTarget {
     codeDigest: string | null;
 }
 export interface RoleDeliveryContext extends DeliveryContext {
+    runnerConstraints?: readonly string[];
     selectionIssue?: ReturnType<typeof greenSelectionIssue>;
     currentTarget?: RoleDeliveryCurrentTarget;
     roleBindings?: readonly RoleContractBinding[];

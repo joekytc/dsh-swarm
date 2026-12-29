@@ -1326,6 +1326,24 @@ describe('adopted V2 phase creation receipts', () => {
     }
   });
 
+  it('discards the entire stale stall decision after another service commits a card', async () => {
+    const fixture = await setup();
+    try {
+      const { svc, chain, dir } = fixture;
+      const stale = await svc.snapshot();
+      const other = new KanbanService(new FileEventStore(dir));
+      const card = await phaseCard(other, chain.id);
+      expect(await svc.blockStalledPhase(chain.id, stale, 'stalled', card.id)).toBe(false);
+      const latest = await svc.snapshot();
+      expect(latest.chains.get(chain.id)?.status).toBe('executing');
+      expect(latest.events.some(event => event.kind === 'chain/blocked' || event.kind === 'task/commented')).toBe(false);
+      expect(latest.runtime.phaseCards.size).toBe(1);
+    } finally {
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
   it('advances after a persisted receipt even when the tool result is lost', async () => {
     const fixture = await setup();
     const cursors = new Map<string, ChainOrchestration>();
@@ -3471,6 +3489,32 @@ describe('Task 7a: V session recovery after model switch and host incarnation re
       }, orch)).rejects.toThrow('cannot prepare session while it is live');
       expect(agents.create).toHaveBeenCalledTimes(1);
       expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('resumes the proven stored V session when its cursor is lost and rejects a foreign workspace', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const target = { kind: 'orchestration' as const, chainId: chain.id, phase: 'p' as const };
+      const round = await svc.openRuntimeRound(target);
+      const id = 'kbn-v-' + chain.id;
+      const attempt = await svc.reserveRuntimeAttempt(target, round.id, id);
+      await svc.settleRuntimeAttempt(attempt, 'failure', [], { code: 'unknown', category: 'runtime-assembly', detail: 'lost binding' });
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(), session: { header: { id }, events: [] } };
+      const agents = { get: () => undefined, create: vi.fn(), resume: vi.fn(async () => ({ agent })) };
+      const header = { id, cwd: '/other' };
+      const ctx = { get: (key: string) => key === 'sessionPersistence' ? { stat: async () => ({ header }) } : fakeWsCtx().get(key) };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: null, waitingOn: null };
+      const run = () => getVAgent({ ctx: ctx as never, kanban: svc, agents,
+        configProvider: stubConfigProvider(), defaultModel: undefined, wiki: {} as never }, orch);
+      await expect(run()).rejects.toThrow(/workspace/);
+      expect(agents.resume).not.toHaveBeenCalled();
+      header.cwd = svc.snapshotSync().chains.get(chain.id)!.workspaceDir!;
+      expect(await run()).toBe(agent);
+      expect(orch.sessionId).toBe(id);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).toHaveBeenCalledTimes(1);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

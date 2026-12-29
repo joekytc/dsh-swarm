@@ -81,6 +81,7 @@ export declare class Dispatcher {
     /** Wait for background task runs launched by this dispatcher to settle. */
     settled(chainId?: string): Promise<void>;
     private runV2Task;
+    private runOwnedTask;
     start(intervalMs: number): void;
     /** Clamp the scanned cursor after a purge without skipping surviving events. */
     onPurge(): Promise<void>;

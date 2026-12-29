@@ -9,6 +9,7 @@ import { buildPrefetchTools } from '../../src/tools/prefetch-tools.js';
 import { installRoleTools, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard } from '../../src/roles/toolsets.js';
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
+import { markSessionComposition } from '../../src/dispatcher/session-identity.js';
 import { buildRepoSlug } from '../../src/domain/memory.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission, createDownstreamFixtureTask, seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
@@ -56,6 +57,18 @@ describe('role boundary execution', () => {
     expect(guard({ name: 'prefetch_file', arguments: { taskId: other.id }, agent })).toMatch(/bound task/);
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/other/${own.chainId}/${own.id}.md` }, agent })).toMatch(/outside-task-namespace/);
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/${buildRepoSlug(dirs[0]!)}/${own.chainId}/${own.id}.md` }, agent })).toBeUndefined();
+  });
+
+  it('stops conflicting identities with an owner recovery path and permits reads after a verified rebind', async () => {
+    const { service, own, other } = await cards();
+    const guard = buildCompletedRoleSessionGuard(service);
+    const id = `kbn-${own.id}-r1`;
+    const agent = { id, session: { header: { id, agentPreset: 'kanban-w' } } };
+    markSessionComposition(agent, { role: 'w', taskId: other.id });
+    expect(guard({ name: 'kanban_show', agent })).toMatch(/conflicting role task binding.*host/i);
+    markSessionComposition(agent, { role: 'w', taskId: own.id });
+    expect(guard({ name: 'kanban_show', agent })).toBeUndefined();
+    expect(guard({ name: 'kanban_comment', arguments: { taskId: other.id }, agent })).toMatch(/bound task/);
   });
 
   it('a rotated session incarnation keeps the same role task binding', async () => {

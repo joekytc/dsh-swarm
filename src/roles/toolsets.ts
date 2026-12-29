@@ -643,7 +643,9 @@ export function buildCompletedRoleSessionGuard(
       return 'permission denied: conflicting role session identity';
     }
     if (roleSession && !roleTaskId) return 'permission denied: unknown role session identity';
-    if (roleTaskId && markerTaskId && roleTaskId !== markerTaskId) return 'permission denied: conflicting role task binding';
+    if (roleTaskId && markerTaskId && roleTaskId !== markerTaskId) {
+      return 'permission denied: conflicting role task binding. Stop tool calls and report the mismatch. The host must restore the current task session before retrying.';
+    }
     if (!roleSession && !markerTaskId) {
       if ([ownId, parentId].some((id) => typeof id === 'string' && id.startsWith('kbn-') && !id.startsWith('kbn-v-'))) {
         return 'permission denied: unknown role session identity';

@@ -509,6 +509,7 @@ describe('per-repository delivery evidence', () => {
       expect(calls[0]).toBe('close:interrupted-request');
       expect(calls[1]).toMatch(/^run:green-/);
       expect(result).toMatchObject({ ok: false, code: 'verification-incomplete' });
+      expect(result).toMatchObject({ completeEligible: false, nextAction: expect.stringContaining('secondary') });
     } finally { await fixture.dispose(); }
   });
 

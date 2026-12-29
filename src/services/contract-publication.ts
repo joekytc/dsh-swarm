@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { relative, sep } from 'node:path';
+import { pendingPlanPublication } from '../domain/kanban-recovery.js';
 import { contractW3PublicationBlockers } from '../domain/review-target.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
@@ -798,8 +799,38 @@ export class ContractPublicationService {
   }
 
   async verifyForCompletion(taskId: string, read: PublicationWriter['read']): Promise<void> {
+    return this.serialized(taskId, () => this.verifyOrRecover(taskId, read));
+  }
+
+  private async verifyOrRecover(taskId: string, read: PublicationWriter['read']): Promise<void> {
     const state = await this.deps.kanban.snapshot();
     const task = state.tasks.get(taskId);
+    const pending = pendingPlanPublication(state, taskId);
+    if (task && pending) {
+      requireRunningW(task, state);
+      const path = this.deps.mode === 'local' ? localPagePath(task, pending.contentDigest)
+        : remotePagePath(this.deps.pagePrefix ?? 'projects/', state, task, pending.contentDigest);
+      if (path !== pending.pagePath || pending.requestId !== `publication:${taskId}:w2:${pending.contentDigest}`
+        || publicationPhase(state, task) !== 'w2') throw fail('publication checkpoint identity changed');
+      const page = await read(path);
+      if (page.path !== path || !publicationBodyDigests(page.rawMd).includes(pending.contentDigest)) {
+        throw fail('publication readback mismatched; restore the original page before completing without content');
+      }
+      await this.verifyReadbackSources(taskId, page.rawMd, pending);
+      const result: ArtifactRef = { path, sha256: pending.contentDigest, mediaType: 'text/markdown', complete: true };
+      if (pending.step !== 'verified') {
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint', chainId: task.chainId,
+          publication: { ...pending, step: 'verified', result },
+        }, taskId);
+      }
+      await this.deps.kanban.appendContractEvent({
+        type: 'contract/publication-recorded', chainId: task.chainId,
+        publication: { taskId, phase: 'w2', pagePath: path, contentDigest: pending.contentDigest,
+          sourceRefs: pending.sourceRefs, result },
+      }, taskId);
+      return;
+    }
     const record = state.contracts?.publications.get(taskId);
     if (!task || !record || record.taskId !== taskId || !record.result.complete
       || record.result.path !== record.pagePath || record.result.sha256 !== record.contentDigest) throw fail('publication receipt unavailable');
@@ -822,8 +853,12 @@ export class ContractPublicationService {
   }
 
   publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult> {
+    return this.serialized(taskId, () => this.publishOnce(taskId, content, writer));
+  }
+
+  private serialized<Result>(taskId: string, work: () => Promise<Result>): Promise<Result> {
     const previous = this.queues.get(taskId) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(() => this.publishOnce(taskId, content, writer));
+    const current = previous.catch(() => undefined).then(work);
     this.queues.set(taskId, current);
     return current.finally(() => {
       if (this.queues.get(taskId) === current) this.queues.delete(taskId);

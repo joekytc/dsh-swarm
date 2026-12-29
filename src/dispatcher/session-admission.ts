@@ -195,6 +195,15 @@ function validOwner(owner: OwnerRecord, token: string): boolean {
 }
 
 function processStartId(pid: number): string {
+  if (process.platform === 'win32') {
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('invalid process ID');
+    const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const ticks = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().Ticks`],
+    { encoding: 'utf8', timeout: 2_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    if (!/^\d+$/.test(ticks)) throw new Error('process birth identity unavailable');
+    return ticks;
+  }
   if (process.platform === 'linux') {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const startTicks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];

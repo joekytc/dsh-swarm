@@ -29,9 +29,17 @@ export interface Recovery {
   doNot: string;
 }
 
+export function pendingPlanPublication(state: BoardState, taskId: string) {
+  if (state.contracts?.publications.has(taskId)) return;
+  const pending = [...(state.contracts?.pendingPublications.values() ?? [])].filter(record => record.taskId === taskId);
+  const record = pending[0];
+  if (pending.length === 1 && record?.phase === 'w2' && record.step !== 'requested') return record;
+}
+
 /** A destination is an output, never an input binding on a first publication. */
 export function publicationAction(state: BoardState, task: Task): string {
   if (state.contracts?.publications.has(task.id)) return '复用本卡回执，不重发';
+  if (pendingPlanPublication(state, task.id)) return '已有 W2 检查点，正式调用 kanban_complete，metadata={}，省略 content。服务核对原页，匹配后补回执，不重发；读取失败或内容变化时保留检查点，页面恢复后再试。';
   if ([...(state.contracts?.pendingPublications.values() ?? [])].some(p => p.taskId === task.id)) return '按已有检查点核对原文，不另发';
   return '首发：路径由服务生成，本地 pagePath=auto，远端仅传 content；绑定发布能力时可直接 kanban_complete 带 content';
 }

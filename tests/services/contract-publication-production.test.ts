@@ -279,6 +279,9 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
     }, { agent }),
     completionSchema: tools.get('kanban_complete')!.parameters.properties.metadata!,
     completionDescriptor: () => tools.get('kanban_completion_descriptor')!.execute({}, { agent }),
+    preview: () => tools.get('kanban_complete')!.execute({
+      taskId: fixture.task.id, summary: 'published from the trusted tool receipt', metadata: {}, dryRun: true,
+    }, { agent }),
     publish: async (content: string, pagePath = 'model-supplied.md') => await tools.get('local_w_write')!.execute({
       pagePath, content,
     }, { agent }) as PublishedToolReceipt,
@@ -289,6 +292,28 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
 }
 
 describe('trusted v2 publication coordinator', () => {
+  it('recovers W2 through completion alone after uncertain readback without trusting a changed page', async () => {
+    const fixture = await w2Fixture();
+    const tools = await localPublicationTools(fixture);
+    const write = vi.spyOn(tools.wiki, 'write');
+    const read = tools.wiki.read.bind(tools.wiki);
+    const spy = vi.spyOn(tools.wiki, 'read').mockRejectedValueOnce(new Error('offline'));
+    await expect(tools.combined('# W2 notes')).rejects.toThrow(/readback.*kanban_complete.*省略 content/);
+    const state = () => fixture.service.snapshotSync();
+    const before = state().events.length;
+    await expect(tools.preview()).resolves.toMatchObject({
+      readiness: 'requires-execution', pendingChecks: expect.arrayContaining(['publish-or-reconcile']),
+    });
+    expect(state().events).toHaveLength(before);
+    spy.mockImplementationOnce(async path => ({ ...await read(path), rawMd: 'changed' }));
+    await expect(tools.complete({})).rejects.toThrow(/readback/);
+    expect(state().contracts!.publications.size).toBe(0);
+    await tools.complete({});
+    expect(state().tasks.get(fixture.task.id)?.status).toBe('done');
+    expect(state().events.filter(event => event.kind === 'contract/publication-recorded')).toHaveLength(1);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
   it('publishes the exact adopted structured plan along with W2 commentary', async () => {
     const fixture = await w2Fixture();
     const sink = memoryWriter();
