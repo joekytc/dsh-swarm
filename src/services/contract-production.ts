@@ -448,9 +448,16 @@ export async function createContractProductionExecution(deps: ContractProduction
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
       const current = readBoardSnapshot(deps.service);
       const active = current.contracts?.active.get(guard.chainId);
-      if (!active
+      const pending = current.contracts?.pendingRuns.get(guard.requestId)?.request.request;
+      const settlement = guard.runtimeIdentity && pending?.origin === 'd-gate'
+        && pending.taskId === guard.taskId && pending.chainId === guard.chainId
+        && canonicalDigest(pending.expectedPolicyRef) === canonicalDigest(guard.policyRef)
+        && canonicalDigest(pending.expectedPlanRef) === canonicalDigest(guard.planRef)
+        && (event.type === 'contract/run-assessed' || event.type === 'contract/run-reconciled'
+          || (event.type === 'contract/run-checkpoint' && event.pending.state === 'interrupted'));
+      if (!settlement && (!active
         || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
-        || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
+        || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef))) return false;
       if (guard.runtimeIdentity) {
         if (guard.runtimeIdentity.target.kind !== 'task' || guard.runtimeIdentity.target.chainId !== guard.chainId
           || guard.runtimeIdentity.target.taskId !== guard.taskId) return false;

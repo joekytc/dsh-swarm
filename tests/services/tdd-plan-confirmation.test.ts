@@ -60,6 +60,23 @@ describe('multi-repository planning policy display', () => {
     const detail = formatPlanningPolicyApprovalCard(single, request(checklist), canonicalDigest(single), planningImpact as never);
     expect(detail).not.toContain('逐仓仓库与三段分支');
   });
+  it('renders the exact approved package and the separate full gate on the approval card', () => {
+    const requirement = policy.verificationRequirements[0]!;
+    const candidate: PolicyBody = { ...policy,
+      runnerConstraints: ['runner=go; source=go.mod; command=["go","test","-json","./..."]'],
+      runnerConstraintKinds: ['user-requirement'],
+      verificationRequirements: [
+        { ...requirement, scope: { kind: 'go-packages', repoIndex: 0, cwd: 'service', packages: ['./internal/refund'] } },
+        { ...requirement, scope: { kind: 'repository', repoIndex: 1, cwd: '.', constraintIndex: 0 } },
+      ],
+    };
+    const detail = formatPlanningPolicyApprovalCard(candidate, request(checklist), canonicalDigest(candidate), planningImpact as never);
+    expect(detail).toContain('第 1 仓；工作目录 service；实际验证目标');
+    expect(detail).toContain('internal');
+    expect(detail).toContain('第 2 仓；工作目录');
+    expect(detail).toContain('全仓门禁，对应用户要求第 1 项');
+    expect(diffPlanningPolicies(policy, candidate).map(entry => entry.after).join('\n')).toContain('全仓门禁');
+  });
   it('shows the primary branch triple without a multi-repo block and distinguishes omission from null', () => {
     for (const mergeTarget of [undefined, null, 'release']) {
       const repo = { ...policy.repo, baseBranch: 'stable', targetBranch: 'stable', mergeTarget };
@@ -244,7 +261,8 @@ describe('scoped TDD approval', () => {
         `installCommand:${JSON.stringify(installCommand)}`,
         'Set CI=1 for verification',
       ],
-      verificationRequirements: [{ targetId: 'story-1', layer: 'unit', method: 'automated', gapId: null }],
+      verificationRequirements: [{ targetId: 'story-1', layer: 'unit', method: 'automated', gapId: null,
+        scope: { kind: 'files', repoIndex: 0, cwd: '.', files: ['tests/a.test.ts'] } }],
       exactFiles: ['tests/a.test.ts', 'vitest.config.ts', 'src/new-feature.ts'],
       gaps: [{ id: 'gap-1', targetIds: ['story-1'], reason: 'Runner is not detected', alternatives: ['Use local Vitest'], remainingRisk: 'CI may differ', environment: ['CI'] }],
       featurePushRequired: false,
@@ -340,6 +358,7 @@ describe('scoped TDD approval', () => {
     expect(detail).toContain('环境复检：通过');
     expect(detail).toContain('基线提交：base\\-sha');
     expect(detail).toContain('测试范围：tests\\/a\\.test\\.ts');
+    expect(detail).toContain('实际验证目标 tests\\/a\\.test\\.ts');
     expect(detail).toContain('自动化测试工具检查：未附加已保存的扫描报告');
     expect(detail).toContain('需求规范工具（OpenSpec）：可用');
     expect(detail).toContain('可用技能：policy helper \\[link\\]\\(https\\:\\/\\/example\\.invalid\\)');

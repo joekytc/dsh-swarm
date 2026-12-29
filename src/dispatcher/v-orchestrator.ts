@@ -630,7 +630,12 @@ export class VOrchestrator {
   /** stall 自动再唤醒（≤3 次）。同链 pending 幂等；建卡成功（stallCount=0）后到期的
    *  re-wake 自动作废（回调内按 stallCount 判空跳过）。 */
   private scheduleRewake(chainId: string, stallCount: number, recheck = false): void {
-    if (this.rewakeTimers.has(chainId)) return;
+    const pending = this.rewakeTimers.get(chainId);
+    if (pending) {
+      if (!recheck) return;
+      clearTimeout(pending);
+      this.rewakeTimers.delete(chainId);
+    }
     const delay = VOrchestrator.STALL_REWAKE_DELAY_MS * stallCount;
     const timer = setTimeout(() => {
       this.rewakeTimers.delete(chainId);
@@ -1136,23 +1141,11 @@ export class VOrchestrator {
         });
 
       // 配置错 fail-fast（P0-4）：模型/effort/模板变量错误重派必撞同一错误——本轮直接链级 block，
-      // 不重试、不 rewake；transient/unknown 仍走下方既有 stall 路径。
+      // 不重试、不 rewake；transient 中断 attempt 等待人工继续；unknown 仍走下方既有 stall 路径。
       const turnAbort = turnError
         ? { code: (turnError as { code?: string }).code ?? null, message: String(turnError) }
         : agent ? lastTurnErrorOf(agent) : null;
       const configError = turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'config' ? turnAbort : null;
-      if (committedState && !committedReceipt && turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) !== 'unknown') {
-        const target = { kind: 'orchestration' as const, chainId, phase: orch.phase as RuntimePhase };
-        const current = committedState.runtime.currentByTarget.get(runtimeTargetKey(target));
-        const identity = [...committedState.runtime.attempts.values()].find(attempt =>
-          attempt.identity.roundId === current?.roundId && attempt.identity.attemptId === current?.attemptId
-          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity ?? null;
-        if (!current?.interruptionId) await this.kanban.interruptRuntime(identity, {
-          id: randomUUID(), identity, target, code: 'model-unavailable', category: 'environment-unavailable',
-          source: 'host', confidence: 'verified', detail: turnAbort.message.slice(0, 2000), evidenceRefs: [],
-        });
-        return;
-      }
       if (configError && !committedReceipt) {
         const detail = (configError.code ?? 'UNKNOWN') + ': ' + (configError.message || 'unknown turn error');
         console.error('[dsh-swarm][debug] V config error (fail-fast) chain=' + chainId + ' phase=' + orch.phase + ': ' + detail);
@@ -1165,6 +1158,18 @@ export class VOrchestrator {
         } catch (err) {
           console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
         }
+        return;
+      }
+      if (committedState && !committedReceipt && turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'transient') {
+        const target = { kind: 'orchestration' as const, chainId, phase: orch.phase as RuntimePhase };
+        const current = committedState.runtime.currentByTarget.get(runtimeTargetKey(target));
+        const identity = [...committedState.runtime.attempts.values()].find(attempt =>
+          attempt.identity.roundId === current?.roundId && attempt.identity.attemptId === current?.attemptId
+          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity ?? null;
+        if (!current?.interruptionId) await this.kanban.interruptRuntime(identity, {
+          id: randomUUID(), identity, target, code: 'model-unavailable', category: 'environment-unavailable',
+          source: 'host', confidence: 'verified', detail: turnAbort.message.slice(0, 2000), evidenceRefs: [],
+        });
         return;
       }
 

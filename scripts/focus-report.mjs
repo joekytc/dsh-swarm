@@ -50,9 +50,12 @@ for await (const line of createInterface({ input })) {
     step = { start: time, categories: new Set() };
   } else if (type === 'assistant/message' && step) {
     const usage = data.usage;
-    const sum = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-    step.tokens = usage && Number.isSafeInteger(usage.inputTokens) && Number.isSafeInteger(usage.outputTokens)
-      ? sum(usage.inputTokens) + sum(usage.cacheReadTokens) + sum(usage.cacheWriteTokens) + sum(usage.outputTokens)
+    const count = value => Number.isSafeInteger(value) && value >= 0;
+    const optionalCount = value => value === undefined || count(value);
+    const usable = usage && count(usage.inputTokens) && count(usage.outputTokens)
+      && optionalCount(usage.cacheReadTokens) && optionalCount(usage.cacheWriteTokens);
+    step.tokens = usable
+      ? usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens
       : undefined;
     step.duration = time - step.start;
   } else if (type === 'tool/call') {

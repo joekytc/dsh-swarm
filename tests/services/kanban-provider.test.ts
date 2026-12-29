@@ -29,8 +29,9 @@ import { resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from '../../src/services/worktree-binding.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
-import { deliveryAnchorsForTask, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { countRuntimeGreenWindowFailures, deliveryAnchorsForTask, runtimeGreenWindowForRun, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { availableReviewReferences } from '../../src/domain/review-completion.js';
+import { selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 
 function mockSnapshot(service: KanbanProvider['service'], state: BoardState) {
@@ -1538,7 +1539,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   }, 30000);
 
-  it.each([false, true])('runs one system GREEN, persists its run/assessment, and completes only with the bound greenRunRef (explicit=%s)', async explicit => {
+  it.each([false, true, 'failed'] as const)('reports and enforces bound system GREEN evidence (explicit=%s)', async explicit => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -1566,9 +1567,9 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         return {
           kill: () => true,
           result: async () => ({
-            exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
-            stdout: { text: 'Tests: 1 passed', truncated: false },
-            stderr: { text: '', truncated: false },
+            exitCode: explicit === 'failed' ? 1 : 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+            stdout: { text: explicit === 'failed' ? 'Tests  2 failed | 18 passed (20)' : 'Tests: 1 passed', truncated: false },
+            stderr: { text: explicit === 'failed' ? ' FAIL  tests/a.test.ts > private-output-marker\nAssertionError: expected private-output-marker to be true\n ❯ tests/a.test.ts:4:12\n' : '', truncated: false },
           }),
         };
       },
@@ -1676,6 +1677,19 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         }).find(tool => tool.name === 'kanban_verify')!;
         const result = await (verify as { execute(args: unknown, exec: unknown): Promise<unknown> })
           .execute({ itemIds: [item.id] }, { agent });
+        if (explicit === 'failed') {
+          expect(result).toMatchObject({ ok: false, completeEligible: false, items: [{
+            itemId: item.id, assessment: 'true-test-failure', diagnostic: {
+              baseline: 'not-compared', counts: { failed: 2, passed: 18, total: 20 },
+              suites: ['tests/a.test.ts'], assertion: { kind: 'AssertionError', file: 'tests/a.test.ts', line: 4, column: 12 },
+            },
+          }] });
+          expect(JSON.stringify(result)).not.toContain('private-output-marker');
+          await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id })).rejects.toThrow(/green-verification-required/);
+          expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
+          expect(shellCalls).toBe(1);
+          return;
+        }
         expect(result).toMatchObject({ ok: true, completeEligible: true });
         expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
         expect(shellCalls).toBe(1);
@@ -1711,7 +1725,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
   });
 
   const gitCheck = ['bash', '-lc', 'git rev-parse HEAD'];
-  async function reuseFixture(size: number, check?: 'command' | 'spec-only' | 'test' | 'patterns' | 'placeholder' | 'unbound' | 'source') {
+  async function reuseFixture(size: number, check?: 'command' | 'spec-only' | 'test' | 'patterns' | 'placeholder' | 'unbound' | 'source', failureCount = 0) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-reuse-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -1736,7 +1750,8 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     ctx.provide('shell' as never, {
       resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
       execute: async (request: { command: string; workdir: string }) => {
-        let output = 'Tests: 1 passed';
+        const failed = shellCalls < failureCount;
+        let output = failed ? 'Tests: 1 failed' : 'Tests: 1 passed';
         if (check && shellCalls === (check === 'source' || check === 'unbound' ? 1 : 0)) {
           expect(request.command).toBe("'bash' '-lc' 'git rev-parse HEAD'");
           output = execFileSync(gitCheck[0]!, gitCheck.slice(1), { cwd: request.workdir, encoding: 'utf8', timeout: 5000 });
@@ -1756,7 +1771,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         return {
           kill: () => true,
           result: async () => ({
-            exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+            exitCode: failed ? 1 : 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
             stdout: { text: output, truncated: false },
             stderr: { text: '', truncated: false },
           }),
@@ -2032,6 +2047,205 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       writeFileSync(join(wt, 'tests', '1.test.ts'), "require('node:assert/strict').ok(1);\n");
       await inspect(items.map(item => item.id));
     } finally { rmSync(fixture.root, { recursive: true, force: true }); }
+  });
+
+  it('reports each verified subset as passed and completes from both persisted batches without another run', async () => {
+    const { root, svc, provider, git, wt, d, acceptanceArtifacts, items, starts } = await reuseFixture(2);
+    try {
+      const first = items[0]!;
+      const second = items[1]!;
+      const red: Array<{ item: typeof first; ref: string }> = [];
+      for (const item of items) {
+        const ref = await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id, [...item.selection.values]);
+        red.push({ item, ref });
+      }
+      svc.setGateV2Hook((task, handoff, context) => provider['evaluateGateV2'](task, context, handoff, false));
+      const identity = svc.currentRuntimeIdentityForTask(d.id, d.sessionId)!;
+      const agent = { id: d.sessionId, session: { header: { id: d.sessionId, cwd: wt } } };
+      bindRuntimeIdentity(agent, identity);
+      const verify = buildContractTools({ kanban: svc, getCaller: () => ({ actor: 'd', boundTaskId: d.id }),
+        executionFor: input => provider.contractExecutionForTool(input), verifyDItems: input => provider['verifyDItems'](input),
+      }).find(tool => tool.name === 'kanban_verify')!;
+      const verifyOnly = (itemId: string) => (verify as { execute(args: unknown, exec: unknown): Promise<unknown> })
+        .execute({ itemIds: [itemId] }, { agent });
+      const handoff = { summary: 'verified feature', completedAt: Date.now(), metadata: {
+        changed_files: ['tests/a.test.ts'], worktree_dir: wt, branch: 'feature/contract', commit_hash: git(wt, 'rev-parse', 'HEAD').trim(),
+        tdd: { items: red.map(value => ({ itemId: value.item.id, selectedFiles: [...value.item.selection.values],
+          redRunRef: value.ref, analysisEvidenceRefs: ['analysis/source.md'] })) },
+      } };
+      expect(await verifyOnly(first.id)).toMatchObject({ ok: true, completeEligible: false, remainingItemIds: [second.id],
+        items: [{ itemId: first.id, status: 'satisfied' }] });
+      await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id })).rejects.toThrow(/green-verification-required/);
+      expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
+      expect(starts()).toBe(1);
+      expect(await verifyOnly(second.id)).toMatchObject({ ok: true, completeEligible: true, remainingItemIds: [],
+        items: [{ itemId: second.id, status: 'satisfied' }] });
+      expect(starts()).toBe(2);
+      expect((await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id })).status).toBe('done');
+      expect(starts()).toBe(2);
+      const state = svc.snapshotSync();
+      const runIds = [...state.contracts!.runs.values()].filter(run => run.origin === 'd-gate').map(run => run.id);
+      expect(state.handoffs.get(d.id)?.metadata['tdd']).toMatchObject({ items: red.map((value, index) => ({
+        itemId: value.item.id, greenRunRef: runIds[index],
+      })) });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['pass', 'fail', 'revised', 'docs-only'] as const)('recovers a recorded GREEN assessment from the D tool (%s)', async scenario => {
+    const { root, svc, provider, git, wt, d, acceptanceArtifacts, item, starts, policyRef, planRef } =
+      await reuseFixture(1, undefined, scenario === 'pass' ? 0 : 1);
+    try {
+      const redRunRef = await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id, [...item.selection.values]);
+      const agent = { id: d.sessionId, session: { header: { id: d.sessionId, cwd: wt } } };
+      bindRuntimeIdentity(agent, svc.currentRuntimeIdentityForTask(d.id, d.sessionId)!);
+      const verify = buildContractTools({ kanban: svc, getCaller: () => ({ actor: 'd', boundTaskId: d.id }),
+        executionFor: input => provider.contractExecutionForTool(input), verifyDItems: input => provider['verifyDItems'](input),
+      }).find(tool => tool.name === 'kanban_verify')!;
+      const verifyItem = (itemId = item.id) => (verify as { execute(args: unknown, exec: unknown): Promise<unknown> })
+        .execute({ itemIds: [itemId] }, { agent });
+      const append = svc.appendContractEvent.bind(svc);
+      const fault = vi.spyOn(svc, 'appendContractEvent').mockImplementation(async (...args) => {
+        if (args[0].type === 'contract/run-assessed') throw new Error('injected assessment write failure');
+        await append(...args);
+      });
+      try {
+        expect(await verifyItem()).toMatchObject({ ok: false,
+          items: [{ reason: { code: 'run-assessment-cas-failed' } }] });
+      } finally {
+        fault.mockRestore();
+      }
+      const staged = svc.snapshotSync().contracts!;
+      const run = [...staged.runs.values()].find(value => value.origin === 'd-gate')!;
+      expect(run).toBeDefined();
+      expect([...staged.assessments.values()].filter(value => value.runId === run.id)).toHaveLength(0);
+      expect(starts()).toBe(1);
+      expect(svc.currentGreenFailureBudget(d.chainId, item.obligationIds[0]!)).toMatchObject({
+        count: 0, reservedCount: 1,
+      });
+      const interrupt = svc.currentRuntimeIdentityForTask(d.id, d.sessionId)!;
+      await svc.interruptRuntime(interrupt, {
+        id: 'assessment-recovery-interruption-' + d.id, identity: interrupt, target: interrupt.target,
+        code: 'runtime-unavailable', category: 'environment-unavailable', source: 'gate', confidence: 'verified',
+        detail: 'injected host restart', evidenceRefs: [],
+      });
+      await continueGateTask(svc, d.id, 'assessment-recovery');
+      bindRuntimeIdentity(agent, svc.currentRuntimeIdentityForTask(d.id, d.sessionId)!, { priorAttemptTerminal: true });
+
+      if (scenario === 'revised' || scenario === 'docs-only') {
+        const oldPlan = staged.plans.get(`${planRef.id}:${planRef.revision}`)!;
+        const oldPolicy = staged.policies.get(`${policyRef.id}:${policyRef.revision}`)!;
+        const docs = scenario === 'docs-only';
+        const revisedItem = { ...item, id: 'revised-item', ...(docs
+          ? { method: 'docs-only' as const, runner: null, argv: [] } : {}) };
+        const policyBody = { ...oldPolicy.body, verificationRequirements: oldPolicy.body.verificationRequirements.map(
+          requirement => ({ ...requirement, method: 'docs-only' as const }),
+        ) };
+        const newPolicyRef = docs ? { ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(policyBody) } : policyRef;
+        const body = { ...oldPlan.body, items: [revisedItem], policyRef: newPolicyRef };
+        const plan = { ...oldPlan, body, previous: planRef,
+          ref: { ...planRef, revision: planRef.revision + 1, digest: canonicalDigest(body) } };
+        const content = { version: 1, planBody: body, ...(docs ? { policyBody } : {}) };
+        const artifact = await acceptanceArtifacts.putJson(content);
+        const candidate = {
+          id: 'recovery-revision', ref: { id: 'recovery-revision', revision: 1, digest: artifact.sha256 },
+          artifact, requestingTaskId: d.id, policyRef, planRef, codeDigest: run.after.inputDigest,
+        };
+        const approval = {
+          id: 'approved-recovery-revision', requestId: 'ask-recovery-revision', candidateDigest: candidate.ref.digest,
+          context: { kind: 'amendment' as const, chainId: d.chainId, taskId: d.id, policyRef, planRef, codeDigest: candidate.codeDigest },
+          decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: Date.now(),
+        };
+        await svc.appendContractEvent({ type: 'contract/revision-requested', chainId: d.chainId, taskId: d.id,
+          candidate, oldRefs: { policyRef, planRef }, codeDigest: candidate.codeDigest }, d.id);
+        if (docs) {
+          await svc.appendContractEvent({ type: 'contract/policy-approved', chainId: d.chainId, approval,
+            policy: { ...oldPolicy, ref: newPolicyRef, previous: policyRef, body: policyBody, sourceRefs: [approval.id] } }, null);
+        }
+        await svc.appendContractEvent({ type: 'contract/plan-proposed', chainId: d.chainId, plan, producerTaskId: d.id }, d.id);
+        await svc.appendContractEvent({ type: 'contract/revision-approved', chainId: d.chainId, candidateRef: candidate.ref,
+          approval, newPolicyRef, newPlanRef: plan.ref }, null);
+        await svc.appendContractEvent({ type: 'contract/plan-adopted', chainId: d.chainId, expectedPolicyRef: policyRef,
+          expectedPlanRef: planRef, planRef: plan.ref, basisRefs: [approval.id], budgetSnapshot: { [item.obligationIds[0]!]: 5 },
+          obligationBindings: [{ itemId: revisedItem.id, obligationIds: revisedItem.obligationIds, basisRefs: ['approved'] }] }, null);
+        if (docs) {
+          const context = { protocol: 2 as const, taskId: d.id, taskChainId: d.chainId, sessionId: d.sessionId,
+            worktreeDir: wt, commitHash: git(wt, 'rev-parse', 'HEAD').trim(), branch: 'feature/contract',
+            policyRef: newPolicyRef, planRef: plan.ref, selectedFiles: [] };
+          const result = await provider['evaluateGateV2'](d, context, undefined, false);
+          expect(result.outcome, JSON.stringify(result.outcome)).toMatchObject({ kind: 'ready-for-dt', runRefs: [] });
+        } else {
+          expect(await verifyItem(revisedItem.id)).toMatchObject({ ok: true, completeEligible: true });
+        }
+        const current = svc.snapshotSync();
+        const oldWindow = runtimeGreenWindowForRun(current, run, item.obligationIds[0]!)!;
+        expect(countRuntimeGreenWindowFailures(current, oldWindow)).toBe(1);
+        if (!docs) expect(svc.currentGreenFailureBudget(d.chainId, item.obligationIds[0]!)).toMatchObject({ count: 0, reservedCount: 0 });
+        expect(starts()).toBe(docs ? 1 : 2);
+        return;
+      }
+      if (scenario === 'fail') {
+        const observations = await Promise.all([verifyItem(), verifyItem()]);
+        const current = svc.snapshotSync().contracts!;
+        expect([...current.assessments.values()].filter(value => value.runId === run.id)).toMatchObject([
+          { category: 'true-test-failure', failureObligationIds: item.obligationIds },
+        ]);
+        expect([...current.failureLedger.values()].filter(value => value.runId === run.id && value.action === 'debit')).toHaveLength(1);
+        for (const observation of observations) {
+          expect(observation).toMatchObject({ ok: false, items: [
+            { runId: run.id, assessment: 'true-test-failure' },
+          ] });
+        }
+        expect(svc.currentGreenFailureBudget(d.chainId, item.obligationIds[0]!)).toMatchObject({
+          count: 1, reservedCount: 0,
+        });
+        expect(starts()).toBe(1);
+        return;
+      }
+      const retry = await verifyItem();
+      expect(retry, JSON.stringify(retry)).toMatchObject({
+        ok: true, completeEligible: true, items: [{ runId: run.id, status: 'satisfied' }],
+      });
+      expect(starts()).toBe(1);
+      expect(svc.currentGreenFailureBudget(d.chainId, item.obligationIds[0]!)).toMatchObject({
+        count: 0, reservedCount: 0,
+      });
+      const handoff = { summary: 'verified feature', completedAt: Date.now(), metadata: {
+        changed_files: ['tests/a.test.ts'], worktree_dir: wt, branch: 'feature/contract', commit_hash: git(wt, 'rev-parse', 'HEAD').trim(),
+        tdd: { items: [{ itemId: item.id, selectedFiles: [...item.selection.values],
+          redRunRef, analysisEvidenceRefs: ['analysis/source.md'] }] },
+      } };
+      expect((await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id })).status).toBe('done');
+      expect(selectCurrentReviewEvidence(svc.snapshotSync(), d.chainId, d.id, policyRef, planRef)?.runs)
+        .toMatchObject([{ id: run.id }]);
+      expect(starts()).toBe(1);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('prepares a selected item while an unselected item awaits reconciliation', async () => {
+    const { root, svc, provider, git, wt, d, acceptanceArtifacts, items, policyRef, planRef, starts } = await reuseFixture(2);
+    try {
+      const [selected, pendingItem] = items;
+      await captureRed(svc, acceptanceArtifacts, d.id, wt, selected!.id, [...selected!.selection.values]);
+      const state = svc.snapshotSync();
+      const task = state.tasks.get(d.id)!;
+      const request = { requestId: 'pending-other-item', taskId: d.id, chainId: d.chainId, itemId: pendingItem!.id,
+        origin: 'd-gate' as const, expectedPolicyRef: policyRef, expectedPlanRef: planRef, selectedFiles: [...pendingItem!.selection.values] };
+      const prior = [...state.contracts!.pendingRuns.values()][0]!;
+      state.contracts!.pendingRuns.set(request.requestId, { ...prior, state: 'running', request: { ...prior.request, request } });
+      const snapshot = mockSnapshot(svc, state);
+      try {
+        vi.spyOn(svc, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 0 });
+        const context = { protocol: 2 as const, taskId: task.id, taskChainId: task.chainId, sessionId: task.sessionId,
+          policyRef, planRef, branch: 'feature/contract', worktreeDir: wt, commitHash: git(wt, 'rev-parse', 'HEAD').trim(), selectedFiles: [] };
+        expect(await provider['prepareGreenBatch'](task, context, undefined, [selected!.id])).toMatchObject({
+          batch: [{ item: { id: selected!.id } }],
+        });
+        expect(await provider['prepareGreenBatch'](task, context)).toMatchObject({
+          outcome: { ok: false, code: 'green-request-unresolved', paths: [pendingItem!.id] },
+        });
+        expect(starts()).toBe(0);
+      } finally { snapshot.mockRestore(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('validates every selected item before starting any GREEN process', async () => {

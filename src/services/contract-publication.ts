@@ -7,6 +7,8 @@ import { validateContractReviewResult } from '../domain/review-result-validation
 import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
 import { verifiedNoCodeChangeEvidence, sourceLikeChangedFiles } from '../domain/delivery-evidence.js';
 import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { resolveContract, scopeNotice } from '../domain/contract-policy.js';
+import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import {
   canonicalDigest,
   type ArtifactRef,
@@ -17,7 +19,6 @@ import {
   type Ref,
   type RunRecord,
 } from '../domain/execution-contract.js';
-import { resolveContract } from '../domain/contract-policy.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { chainRepoSlug } from '../domain/memory.js';
 import {
@@ -872,6 +873,17 @@ export class ContractPublicationService {
     }
     // 清单页链接随正文一起落盘：回执摘要必须覆盖最终正文，
     // 否则发布后再补链接会改写已盖章的页面，收尾审计将无法自证。
+    const task = state.tasks.get(taskId);
+    const active = task && state.contracts?.active.get(task.chainId);
+    if (task && active?.planRef && publicationPhase(state, task) === 'w3') {
+      const source = selectFinalDParent(state, task.chainId, task.parents);
+      const evidence = source.ok ? selectCurrentReviewEvidence(state, task.chainId, source.finalD.id, active.policyRef, active.planRef) : null;
+      const notices = [...new Set((evidence?.assessments ?? []).map(scopeNotice).filter(Boolean))];
+      if (notices.length) {
+        const block = '\n\n## 验收范围外的失败（系统记录）\n\n' + notices.map(value => '- ' + value).join('\n') + '\n';
+        if (!content.includes(block)) content = content.trimEnd() + block;
+      }
+    }
     content = this.withChecklistBackLink(state, taskId, content);
     let context = await resolveTrustedPublicationContext({
       state,

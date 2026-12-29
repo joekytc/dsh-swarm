@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquireCreationAdmission, admissionToken, purgeAdmissionLeftovers } from '../../src/dispatcher/session-admission.js';
+import { withTaskOwnership } from '../../src/dispatcher/reconcile.js';
 
 const moduleUrl = new URL('../../src/dispatcher/session-admission.ts', import.meta.url).href;
 const staleTime = new Date(Date.now() - 3_600_000);
@@ -82,6 +83,70 @@ describe('session admission across real processes', () => {
       recovered.release();
       expect(readdirSync(admissionDir)).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('takes over a task run lock immediately after its owner is proven dead', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-owner-dead-'));
+    const logFile = join(dir, 'dispatcher.log');
+    const storageDir = join(dir, 'task-runs');
+    const taskId = 't_dead_owner';
+    const childCode = `
+      import { acquireCreationAdmission } from ${JSON.stringify(moduleUrl)};
+      const admission = acquireCreationAdmission(${JSON.stringify(storageDir)}, ${JSON.stringify(taskId)});
+      console.log(JSON.stringify({ acquired: admission.acquired, verified: admission.verify() }));
+      if (!admission.acquired) process.exit(1);
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', childCode]);
+    try {
+      expect(JSON.parse(await nextLine(child))).toEqual({ acquired: true, verified: true });
+      child.kill('SIGKILL');
+      await new Promise<void>(resolve => child.once('exit', () => resolve()));
+      let ran = false;
+      await withTaskOwnership(logFile, taskId, async () => { ran = true; });
+      expect(ran).toBe(true);
+      expect(readdirSync(join(storageDir, 'session-admission'))).toEqual([]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>(resolve => child.once('exit', () => resolve()));
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('preserves a live owner with a malformed task ticket (aged lock: %s)', async aged => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-owner-corrupt-'));
+    const logFile = join(dir, 'dispatcher.log');
+    const storageDir = join(dir, 'task-runs');
+    const taskId = 't_live_corrupt';
+    const childCode = `
+      import { acquireCreationAdmission } from ${JSON.stringify(moduleUrl)};
+      const admission = acquireCreationAdmission(${JSON.stringify(storageDir)}, ${JSON.stringify(taskId)});
+      console.log(JSON.stringify({ acquired: admission.acquired, verified: admission.verify() }));
+      if (!admission.acquired) process.exit(1);
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', childCode]);
+    try {
+      expect(JSON.parse(await nextLine(child))).toEqual({ acquired: true, verified: true });
+      const token = admissionToken(storageDir, taskId);
+      expect(token).toBeTruthy();
+      const ticket = join(storageDir, 'session-admission', `${taskId}.ticket.${token}`);
+      writeFileSync(ticket, '{broken-json');
+      if (aged) utimesSync(join(storageDir, 'session-admission', `${taskId}.lock`), staleTime, staleTime);
+      let ran = false;
+      await withTaskOwnership(logFile, taskId, async () => { ran = true; });
+      expect(ran).toBe(false);
+      expect(readFileSync(ticket, 'utf8')).toBe('{broken-json');
+      expect(admissionToken(storageDir, taskId)).toBe(token);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>(resolve => child.once('exit', () => resolve()));
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('does not reclaim an old admission held by a live child and preserves its verification', async () => {

@@ -1,6 +1,6 @@
 import { isAbsoluteLocalPath, lexicalCanonicalizePath, localPathComparisonKey, localPathSegments } from './path-containment.js';
 import { canonicalDigest, validateBranchSemantics } from './execution-contract.js';
-import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, Ref, RiskInput, PtDecision, RiskKey, RepoBinding } from './execution-contract.js';
+import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, RunAssessment, CodeState, Ref, RiskInput, PtDecision, RiskKey, RepoBinding, VerificationScope, VerificationItem } from './execution-contract.js';
 
 type Check = ((value: unknown) => boolean) & { pathOf?: (value: unknown, path: string) => string | null };
 function withPath(check: (value: unknown) => boolean, pathOf: (value: unknown, path: string) => string | null): Check {
@@ -138,11 +138,29 @@ const repoBinding: Check = withPath(
     return null;
   },
 );
+const nonNegativeInteger: Check = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const checkPackageDir: Check = value => value === '.' || (typeof value === 'string'
+  && value.startsWith('./') && file(value.slice(2)) && /^[a-zA-Z0-9_./-]+$/.test(value)
+  && !value.split('/').includes('...'));
+const verificationScope: Check = value => {
+  if (!value || typeof value !== 'object') return false;
+  const kind = (value as Record<string, unknown>)['kind'];
+  const binding = { kind: (input: unknown) => input === kind, repoIndex: nonNegativeInteger,
+    cwd: (input: unknown) => input === '.' || file(input) };
+  if (kind === 'files') return shape({ ...binding, files: list(file) })(value);
+  if (kind === 'go-packages') return shape({ ...binding, packages: list(checkPackageDir) })(value);
+  return kind === 'repository' && shape({ ...binding, constraintIndex: nonNegativeInteger })(value);
+};
+const baseVerificationRequirement = { targetId: text, layer: text, method, gapId: nullable(text) };
+const verificationRequirement: Check = value => value !== null && typeof value === 'object' && Object.hasOwn(value, 'scope')
+  ? shape({ ...baseVerificationRequirement, scope: verificationScope })(value)
+  : shape(baseVerificationRequirement)(value);
+
 const policyFields = {
   repo: repoBinding,
   targets: list(shape({ id: text, text, mandatory: bool })), runnerConstraints: strings,
   dependencyGrants: list(grant), environmentEffects: strings,
-  verificationRequirements: list(shape({ targetId: text, layer: text, method, gapId: nullable(text) })),
+  verificationRequirements: list(verificationRequirement),
   exactFiles: list(file), gaps: list(shape({ id: text, targetIds: strings, reason: text, alternatives: strings, remainingRisk: text, environment: strings })),
   featurePushRequired: bool,
 };
@@ -250,6 +268,16 @@ export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
   if (!unique(policy.verificationRequirements.map(value => canonicalDigest(value)))) return invalid('verificationRequirements');
   for (const requirement of policy.verificationRequirements) {
     if (!targets.has(requirement.targetId)) return invalid('verificationRequirements');
+    const scope = requirement.scope;
+    if (scope) {
+      if (requirement.method !== 'automated' || scope.repoIndex >= allBindings.length) return invalid('verificationRequirements.scope');
+      if (scope.kind === 'repository') {
+        if (policy.runnerConstraintKinds?.[scope.constraintIndex] !== 'user-requirement') return invalid('verificationRequirements.scope.constraintIndex');
+      } else {
+        const targets = scope.kind === 'files' ? scope.files : scope.packages;
+        if (!targets.length || !unique(targets)) return invalid('verificationRequirements.scope');
+      }
+    }
     if (requirement.method === 'approved-gap') {
       const gap = policy.gaps.find(value => value.id === requirement.gapId);
       if (!gap || !gap.targetIds.includes(requirement.targetId)) return invalid('verificationRequirements');
@@ -334,7 +362,7 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
  for (const path of policy.body.exactFiles) {
   if (!plan.items.some(item => item.selection.kind === 'files' && item.selection.values.includes(path))) return planError('items.selection');
  }
- return { ok: true, value: plan };
+ return verificationScopeIssue(plan, policy.body) ?? { ok: true, value: plan };
 }
 
 // New proposals must be executable; replay still accepts the historical plan shape.
@@ -345,6 +373,77 @@ export function validateProposedPlan(raw: unknown, policy: Versioned<PolicyBody>
  if (!issue) return validated;
  return { ok: false, kind: 'correctable', code: 'invalid-plan', paths: [`items[${issue.index}].${issue.field}`],
    evidenceRefs: [], nextAction: issue.nextAction };
+}
+
+export function verificationScopeIssue(plan: PlanBody, policy: PolicyBody): Extract<OperationResult<never>, { ok: false }> | null {
+  const used = new Set<string>();
+  const usedObligations = new Set<string>();
+  for (const [index, requirement] of policy.verificationRequirements.entries()) {
+    const scope = requirement.scope;
+    if (!scope) continue;
+    const matched = plan.items.filter(item => item.targetIds.includes(requirement.targetId)
+      && item.layer === requirement.layer && item.method === requirement.method
+      && matchesVerificationScope(item, scope, policy));
+    const item = matched[0];
+    if (matched.length !== 1 || !item || used.has(item.id) || usedObligations.has(item.obligationIds[0]!)
+      || plan.items.some(other => other.id !== item.id && other.obligationIds.includes(item.obligationIds[0]!))) {
+      return { ok: false, kind: 'correctable', code: 'verification-scope-mismatch',
+        paths: [`policy.verificationRequirements[${index}].scope`], evidenceRefs: [],
+        nextAction: 'Bind the approved repository, directory and targets to a dedicated plan item. Request an approved scope change if the targets must change.' };
+    }
+    used.add(item.id);
+    usedObligations.add(item.obligationIds[0]!);
+  }
+  if (policy.verificationRequirements.some(requirement => requirement.scope)) {
+    const extra = plan.items.find(item => item.method === 'automated' && !used.has(item.id)
+      && item.targetIds.some(target => policy.verificationRequirements.some(requirement => requirement.scope
+        && requirement.targetId === target && requirement.layer === item.layer && requirement.method === item.method)));
+    if (extra) return { ok: false, kind: 'correctable', code: 'verification-scope-mismatch',
+      paths: [`items.${extra.id}.argv`], evidenceRefs: [],
+      nextAction: 'Use only the bound scope and methods for the affected target. Submit a scope amendment if another check is required.' };
+  }
+  return null;
+}
+
+function matchesVerificationScope(item: VerificationItem, scope: VerificationScope, policy: PolicyBody): boolean {
+  if ((item.repoIndex ?? 0) !== scope.repoIndex || item.cwd !== scope.cwd
+    || item.targetIds.length !== 1 || item.obligationIds.length !== 1) return false;
+  if (scope.kind === 'repository') {
+    const supportedTest = canonicalDigest(item.argv) === canonicalDigest(['vitest', 'run']) && item.runner === 'vitest'
+      || canonicalDigest(item.argv) === canonicalDigest(['go', 'test', '-json', './...']) && item.runner === 'go';
+    return item.verificationType === 'test' && supportedTest
+      && hasBoundArgv(item, [policy.runnerConstraints[scope.constraintIndex]!]);
+  }
+  if (item.verificationType !== 'test') return false;
+  if (scope.kind === 'go-packages') {
+    return item.runner === 'go' && item.selection.kind === 'files'
+      && item.selection.values.includes(scope.cwd === '.' ? 'go.mod' : scope.cwd + '/go.mod')
+      && canonicalDigest(item.argv) === canonicalDigest(['go', 'test', '-json', ...scope.packages]);
+  }
+  const targets = scope.files.map(path => scope.cwd === '.' ? path : (path.startsWith(scope.cwd + '/') ? path.slice(scope.cwd.length + 1) : ''));
+  return targets.every(path => path && !path.startsWith('-')) && item.runner === 'vitest' && item.selection.kind === 'files'
+    && scope.files.every(path => item.selection.values.includes(path))
+    && canonicalDigest(item.argv) === canonicalDigest(['vitest', 'run', ...targets]);
+}
+
+export function verifiedItemScope(item: VerificationItem, policy: PolicyBody): VerificationScope | undefined {
+  return policy.verificationRequirements.find(requirement => requirement.scope
+    && item.targetIds.includes(requirement.targetId) && requirement.layer === item.layer
+    && requirement.method === item.method && matchesVerificationScope(item, requirement.scope, policy))?.scope;
+}
+
+/** Scoped nonzero passes are issued only for complete Vitest files with out-of-scope assertion failures. */
+export function scopeNotice(assessment: RunAssessment | undefined): string | null {
+  if (assessment?.producer !== 'system-adapter') return null;
+  return / Outside-scope assertion failures for final summary: (.*)\.$/.exec(assessment.explanation)?.[1] ?? null;
+}
+
+export function acceptedVerificationExit(run: RunRecord, assessment: RunAssessment, item: VerificationItem, policy: PolicyBody): boolean {
+  if (run.process.exitCode === 0) return true;
+  const scope = verifiedItemScope(item, policy);
+  return scope?.kind === 'files' && run.process.exitCode === 1 && assessment.category === 'satisfied'
+    && assessment.producer === 'system-adapter' && (assessment.caseCount ?? 0) > 0
+    && canonicalDigest(assessment.observedFiles) === canonicalDigest(scope.files) && scopeNotice(assessment) !== null;
 }
 
 export function commandSelectionFiles(items: PlanBody['items'], repoIndex = 0): string[] {
@@ -540,7 +639,8 @@ function hasBoundArgv(item: PlanBody['items'][number], constraints: readonly str
 }
 
 export function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded = item.argv): string[] {
-  if (hasBoundArgv(item, policy.runnerConstraints) || greenSelectionMode(item) === 'command') return [...expanded];
+  if (hasBoundArgv(item, policy.runnerConstraints) || greenSelectionMode(item) === 'command'
+    || verifiedItemScope(item, policy)) return [...expanded];
   const selectedTestFiles = item.verificationType === 'test' && item.selection.kind === 'files'
     && !expanded.some(arg => /\{testFiles?\}/.test(arg))
     ? item.selection.values.filter(file => !expanded.includes(file))

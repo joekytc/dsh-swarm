@@ -38,7 +38,7 @@ import {
   type PreparedReviewCompletion,
 } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision, UnresolvedGreen, unresolvedGreenRequests } from './contract-budget.js';
-import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validateProposedPlan, validatePolicy } from './contract-policy.js';
+import { acceptedVerificationExit, approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validateProposedPlan, validatePolicy } from './contract-policy.js';
 import { evaluatePPlanProposal } from './plan-proposal.js';
 import { wPublicationPhase } from './review-target.js';
 import {
@@ -1169,7 +1169,7 @@ export class KanbanService {
         || run.before.headSha !== target.commit || run.after.headSha !== target.commit
         || run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete'
         || canonicalDigest(run.before) !== canonicalDigest(run.after)
-        || run.process.exitCode !== 0 || run.process.signal !== null || run.process.timedOut
+        || !acceptedVerificationExit(run, assessment, item, policy.body) || run.process.signal !== null || run.process.timedOut
         || run.process.aborted || run.process.infrastructureError !== null
         || !run.stdout.complete || !run.stderr.complete
         || assessment.evidenceRefs.length === 0
@@ -2224,7 +2224,7 @@ export class KanbanService {
     runId: string,
     assessmentId: string,
     obligationIds: readonly string[],
-    options: { includeAssessmentEvent: boolean; assessment?: RunAssessment },
+    options: { includeAssessmentEvent: boolean; assessment?: RunAssessment; allowBoundHistory?: boolean },
   ): { admissions: ContractFailureAdmission[]; events: Omit<KanbanEvent, 'seq'>[] | null } {
     const reject = (reason: string): never => { throw new Error('contract failure admission rejected: ' + reason); };
     const contracts = state.contracts;
@@ -2263,8 +2263,10 @@ export class KanbanService {
       reject('run is stale or its input coverage is incomplete');
     }
     const active = contracts!.active.get(run!.chainId);
-    if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(run!.policyRef)
-      || canonicalDigest(active.planRef) !== canonicalDigest(run!.planRef)) {
+    const matchesActive = !!active && canonicalDigest(active.policyRef) === canonicalDigest(run!.policyRef)
+      && canonicalDigest(active.planRef) === canonicalDigest(run!.planRef);
+    if (!matchesActive && !(options.allowBoundHistory && lateBoundRun
+      && obligationIds.every(id => runtimeGreenWindowForRun(state, run!, id)))) {
       reject('run does not match the active policy and plan');
     }
     const plan = contracts!.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`);
@@ -2525,6 +2527,10 @@ export class KanbanService {
           || canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])) {
           throw new Error('W2 publication requires the current active plan and running task');
         }
+        const existing = event.type === 'contract/publication-recorded'
+          ? state.contracts?.publications.get(taskId)
+          : state.contracts?.pendingPublications.get(event.publication.requestId);
+        if (existing && canonicalDigest(existing) === canonicalDigest(event.publication)) return null;
         return [stored];
       }, true);
       return;
@@ -2569,12 +2575,26 @@ export class KanbanService {
         const assessedRun = event.type === 'contract/run-assessed'
           ? state.contracts?.runs.get(event.assessment.runId)
           : undefined;
+        if (event.type === 'contract/run-assessed' && assessedRun && systemAssessment) {
+          if (event.assessment.authorSessionId !== assessedRun.sessionId) {
+            throw new Error('runtime contract assessment crosses its recorded session');
+          }
+          const prior = [...(state.contracts?.assessments.values() ?? [])].find(value =>
+            value.runId === assessedRun.id && value.producer === 'system-adapter'
+            && value.authorSessionId === assessedRun.sessionId);
+          if (prior) {
+            if (canonicalDigest({ ...event.assessment, id: prior.id }) !== canonicalDigest(prior)) {
+              throw new Error('runtime contract assessment conflicts with the recorded result');
+            }
+            return null;
+          }
+        }
         if (event.type === 'contract/run-assessed' && assessedRun?.origin === 'd-gate'
           && event.assessment.category === 'true-test-failure'
           && event.assessment.failureObligationIds.length > 0) {
           const admission = this.contractFailureAdmission(
             state, event.assessment.runId, event.assessment.id, event.assessment.failureObligationIds,
-            { includeAssessmentEvent: false, assessment: event.assessment },
+            { includeAssessmentEvent: false, assessment: event.assessment, allowBoundHistory: true },
           );
           return [stored, ...(admission.events ?? [])];
         }

@@ -314,6 +314,34 @@ describe('trusted v2 publication coordinator', () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
+  it('records one W2 receipt when independent services reconcile the same pending page', async () => {
+    const fixture = await w2Fixture();
+    const sink = memoryWriter();
+    const coordinator = (kanban: KanbanService) => new ContractPublicationService({
+      kanban, artifacts: fixture.artifacts, mode: 'remote',
+    });
+    const first = coordinator(fixture.service);
+    await expect(first.publishForTask(fixture.task.id, '# W2 notes\n', {
+      ...sink.writer, read: async () => { throw new Error('offline'); },
+    })).rejects.toThrow(/readback/i);
+    const second = coordinator(new KanbanService(new FileEventStore(fixture.dir)));
+    let releaseReaders!: () => void;
+    const bothReading = new Promise<void>(resolve => { releaseReaders = resolve; });
+    let readers = 0;
+    const read: PublicationWriter['read'] = async path => {
+      readers += 1;
+      if (readers === 2) releaseReaders();
+      await bothReading;
+      return sink.writer.read(path);
+    };
+    await Promise.all([first.verifyForCompletion(fixture.task.id, read), second.verifyForCompletion(fixture.task.id, read)]);
+    const events = fixture.service.snapshotSync().events.filter(event => event.taskId === fixture.task.id);
+    expect(sink.calls).toEqual({ write: 1, read: 2 });
+    expect(events.filter(event => event.kind === 'contract/publication-checkpoint'
+      && (event.payload['publication'] as { step?: string })?.step === 'verified')).toHaveLength(1);
+    expect(events.filter(event => event.kind === 'contract/publication-recorded')).toHaveLength(1);
+  });
+
   it('publishes the exact adopted structured plan along with W2 commentary', async () => {
     const fixture = await w2Fixture();
     const sink = memoryWriter();

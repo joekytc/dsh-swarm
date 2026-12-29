@@ -80,9 +80,12 @@ describe('shared completion preflight', () => {
       summary: 'plan', metadata: pMetadata(fixture, body), completedAt: Date.now(),
     }, 'p', { boundTaskId: task.id, recordRejection: false });
     expect((await check(plan)).errors.some(issue => issue.path.includes('constraintEvidence'))).toBe(true);
-    const fixed = await check({ ...plan, constraintEvidence: constraints.map((text, constraintIndex) => ({
+    const withoutPolicyRef = Object.fromEntries(
+      Object.entries(plan).filter(([key]) => key !== 'policyRef'),
+    );
+    const fixed = await check({ ...withoutPolicyRef, constraintEvidence: constraints.map((text, constraintIndex) => ({
       constraintIndex, sourceRefs: ['analysis-a'], explanation: text,
-    })) });
+    })) } as unknown as PlanBody);
     expect(fixed.ok, JSON.stringify(fixed.errors)).toBe(true);
   });
 

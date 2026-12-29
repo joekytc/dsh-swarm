@@ -1089,9 +1089,9 @@ describe('ContractExecution', () => {
     expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
-  it('partial input coverage can record a run but never upgrades an explicit report to acceptance', async () => {
+  it.each([0, 1])('records incomplete input coverage without certification or debit (exit: %s)', async exitCode => {
     const fixture = createContractExecutionFixture();
-    fixture.setResult({ stdout: { text: 'Tests: 2 passed', truncated: false } });
+    fixture.setResult({ exitCode, stdout: { text: exitCode ? 'Tests: 2 failed' : 'Tests: 2 passed', truncated: false } });
     const repo: RepoBinding = { repoDir: '/repo', commonGitDir: '/repo/.git', baselineSha: null, targetBranch: 'main' };
     const before = codeState(repo, '/repo/.worktrees/feature', 'source-before', 'partial');
     const after = codeState(repo, '/repo/.worktrees/feature', 'source-before', 'partial');
@@ -1101,7 +1101,27 @@ describe('ContractExecution', () => {
     const record = runValue(await execution.run(fixture.request));
 
     expect(record.before.inputCoverage).toBe('partial');
-    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: 2 });
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: 2, failureObligationIds: [] });
+  });
+
+  it('keeps a live request running when another execution instance receives the same request', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+    const release = fixture.holdResult();
+    const original = await createExecution(fixture);
+    const competing = await createExecution(fixture);
+    const pending = original.run(fixture.request);
+    try {
+      await fixture.waitUntilResult();
+      expect(await competing.run(fixture.request)).toMatchObject({ ok: false, code: 'run-request-active' });
+      expect(fixture.index.pendingRuns.get(fixture.request.requestId)?.state).toBe('running');
+    } finally {
+      release();
+      await pending;
+    }
+    const run = runValue(await pending);
+    expect(runValue(await competing.run(fixture.request)).id).toBe(run.id);
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
   it('run-requested CAS 核对预算快照，快照期间额度变化时不启动宿主', async () => {
@@ -1132,18 +1152,24 @@ describe('ContractExecution', () => {
     expect(assessmentFor(fixture, record.id)?.category).toBe('infrastructure');
   });
 
-  it('保存可复制的完整 spill，同时保留裁尾 inline 不构成报告结论', async () => {
+  it.each([false, true])('assesses the same complete spill on first write and recovery (recover: %s)', async recover => {
     const fixture = createContractExecutionFixture();
     const spillPath = '/host/spills/stdout.log';
-    fixture.setSpill(spillPath, 'complete report: Tests: 2 passed\n');
+    const report = 'Tests: 2 passed\n' + 'x'.repeat(80_000);
+    fixture.setSpill(spillPath, report);
     fixture.setResult({ stdout: { text: 'tail', truncated: true, spillPath } });
     const execution = await createExecution(fixture);
-
-    const record = runValue(await execution.run(fixture.request));
-
+    if (recover) fixture.setCommitFailure('contract/run-assessed');
+    const result = await execution.run(fixture.request);
+    if (recover) {
+      expect(result).toMatchObject({ ok: false, code: 'run-assessment-cas-failed' });
+      fixture.setCommitFailure(null);
+    }
+    const record = runValue(recover ? await execution.run(fixture.request) : result);
     expect(record.stdout.complete).toBe(true);
-    expect(fixture.artifacts.output.get(`${record.id}/stdout`)).toBe('complete report: Tests: 2 passed\n');
-    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: null });
+    expect(fixture.artifacts.output.get(`${record.id}/stdout`)).toBe(report);
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'satisfied', caseCount: 2 });
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
   it('缺少 spill 时仅保存不完整尾部，并保持 unknown', async () => {

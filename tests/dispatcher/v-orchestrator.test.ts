@@ -1213,6 +1213,31 @@ describe('adopted V2 phase creation receipts', () => {
     }
   });
 
+  it('blocks the chain on a configuration turn error instead of interrupting it as transient', async () => {
+    const fixture = await setup();
+    const agents = fakeVTurnEnd({ kind: 'error', error: { code: 'UNKNOWN_MODEL', message: 'unknown model' } });
+    const orch = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), new Map(), {} as never);
+    try {
+      await orch.wakeV(fixture.chain.id);
+      const state = fixture.svc.snapshotSync();
+      expect(state.chains.get(fixture.chain.id)?.status).toBe('blocked');
+      expect(state.events.findLast(event => event.kind === 'chain/blocked')?.payload['reason']).toContain('[config-error]');
+      expect(state.events.filter(event => event.kind === 'runtime/interrupted')).toHaveLength(0);
+      await orch.wakeV(fixture.chain.id);
+      expect(agents.followup).toHaveBeenCalledTimes(1);
+      agents.followup.mockImplementationOnce(() => {});
+      agents.whenIdle.mockImplementationOnce(async () => { await phaseCard(fixture.svc, fixture.chain.id); });
+      await fixture.svc.reopenChain(fixture.chain.id, 'model configuration corrected', 'human');
+      await orch.wakeV(fixture.chain.id);
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.get('p-request')?.target).toMatchObject({ phase: 'p' });
+      expect(fixture.svc.snapshotSync().chains.get(fixture.chain.id)?.status).toBe('executing');
+    } finally {
+      orch.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
   it('does not advance when a matching create call has no persisted receipt', async () => {
     const fixture = await setup();
     const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } },
@@ -1338,6 +1363,54 @@ describe('adopted V2 phase creation receipts', () => {
       expect(latest.chains.get(chain.id)?.status).toBe('executing');
       expect(latest.events.some(event => event.kind === 'chain/blocked' || event.kind === 'task/commented')).toBe(false);
       expect(latest.runtime.phaseCards.size).toBe(1);
+    } finally {
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('does not settle a reserved attempt when its dispatch is superseded before session creation', async () => {
+    const fixture = await setup();
+    try {
+      const { svc, chain, dir } = fixture;
+      const task = await phaseCard(svc, chain.id);
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await svc.openRuntimeRound(target);
+      const identity = await svc.reserveRuntimeAttempt(target, round.id);
+      const before = await svc.snapshot();
+      const create = vi.fn();
+      const resume = vi.fn();
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn(async () => {}) };
+      const ctx = {
+        get: (name: string) => name === 'agents'
+          ? { create, resume, get: () => undefined }
+          : name === 'sessionPersistence' ? persistence : undefined,
+      };
+      const originalSnapshotSync = svc.snapshotSync.bind(svc);
+      let reads = 0;
+      const spy = vi.spyOn(svc, 'snapshotSync').mockImplementation(() => {
+        reads++;
+        const current = originalSnapshotSync();
+        if (reads < 2) return current;
+        const staleTask = current.tasks.get(task.id)!;
+        return { ...current, tasks: new Map(current.tasks).set(task.id, { ...staleTask, status: 'blocked' }) };
+      });
+      try {
+        await new AgentRunner(ctx as never, svc, stubConfigProvider({ storageDir: join(dir, 'runner-storage') }), {} as never)
+          .runTask(task.id, identity);
+      } finally {
+        spy.mockRestore();
+      }
+      const after = await svc.snapshot();
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(create).not.toHaveBeenCalled();
+      expect(resume).not.toHaveBeenCalled();
+      expect(persistence.flush).not.toHaveBeenCalled();
+      expect([...after.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === identity.attemptId)?.status)
+        .toBe('reserved');
+      expect(after.events.filter(event => event.kind === 'runtime/interrupted')
+        .some(event => (event.payload['identity'] as { attemptId?: string } | undefined)?.attemptId === identity.attemptId)).toBe(false);
+      expect(after.events.length).toBe(before.events.length);
     } finally {
       rmSync(fixture.dir, { recursive: true, force: true });
       await fixture.contract.dispose();
@@ -3389,6 +3462,33 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('keeps a post-rejection recheck even when an older stall timer is still pending', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    let orchestrator: VOrchestrator | undefined;
+    vi.useFakeTimers();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agents = fakeV(svc, chain.id, 'no-create');
+      const orchMap = new Map<string, ChainOrchestration>();
+      orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as never);
+      for (let round = 0; round < 3; round += 1) await orchestrator.wakeV(chain.id);
+      expect(orchMap.get(chain.id)?.stallCount).toBe(3);
+      expect(agents.followup).toHaveBeenCalledTimes(3);
+      const rejectBlock = vi.spyOn(svc, 'blockStalledPhase').mockResolvedValueOnce(false);
+      await orchestrator.wakeV(chain.id);
+      expect(rejectBlock).toHaveBeenCalledTimes(1);
+      expect(orchMap.get(chain.id)?.stallCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(agents.followup).toHaveBeenCalledTimes(5);
+      expect(orchMap.get(chain.id)?.stallCount).toBe(1);
+      rejectBlock.mockRestore();
+    } finally {
+      orchestrator?.dispose();
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('stall>0 的重唤醒上下文不带缓存破坏标记（缓存前缀必须稳定）', async () => {
     const { svc, dir, chain, card } = await freshChain();
     try {
@@ -4010,6 +4110,7 @@ function fakeVTurnEnd(reason: Record<string, unknown>) {
   const agent = { followup, whenIdle, session: { events } };
   return {
     followup,
+    whenIdle,
     create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.(fakeVSetupCtx() as never); return { agent }; }),
     resume: vi.fn(async () => ({ agent })),
   };

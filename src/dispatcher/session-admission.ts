@@ -607,7 +607,7 @@ export function repairAdmission(
  */
 function acquireLifetimeTicket(
   dir: string, taskId: string, token: string, staleAfterMs: number, observe?: AdmissionObserver,
-  startId?: string,
+  startId?: string, reclaimDeadOwnerImmediately = false,
 ): { reason: 'busy' | 'unsupported' | 'error'; held: boolean; release(): void; verify(): boolean } {
   const prefix = `${taskId}.ticket.`;
   const path = join(dir, prefix + token);
@@ -637,6 +637,9 @@ function acquireLifetimeTicket(
       const artifact = readLifetimeTicket(otherPath, otherToken);
       if (artifact.kind === 'missing') continue;
       if (artifact.kind === 'broken') {
+        if (reclaimDeadOwnerImmediately && ownerStatus(dir, taskId, otherToken) !== 'dead') {
+          return { tickets, reason: 'error' };
+        }
         const lock = publicLockState(dir, taskId, otherToken, staleAfterMs);
         // A malformed ticket cannot be trusted as an ordering participant. It
         // may be quarantined only when its matching public lock is also stale;
@@ -664,7 +667,8 @@ function acquireLifetimeTicket(
           // observe/age that lock; the doorway itself may have been published
           // more recently, before the holder died.
           const publicLock = readPublicToken(dir, taskId) === otherToken ? join(dir, `${taskId}.lock`) : otherPath;
-          if (Date.now() - statSync(publicLock).mtimeMs <= staleAfterMs) return { tickets, reason: 'busy' };
+          if (!reclaimDeadOwnerImmediately
+            && Date.now() - statSync(publicLock).mtimeMs <= staleAfterMs) return { tickets, reason: 'busy' };
           // Dead tickets participate in ordinary cleanup. Manual removal of
           // unprovable owners is a separate path with a durable audit record.
           unlinkSync(otherPath);
@@ -775,12 +779,15 @@ function tryPlaceLock(dir: string, taskId: string, token: string, startId?: stri
  * @param storageDir 本插件的存储根（`config.storageDir` 展开后的绝对路径）。
  * @param taskId 任务 id；占位文件名由它派生。
  * @param staleAfterMs 陈旧占位回收阈值。
+ * @param reclaimDeadOwnerImmediately Only proven-dead valid owners bypass the age gate;
+ *   malformed or unverifiable artifacts still require staleAfterMs before quarantine.
  */
 export function acquireCreationAdmission(
   storageDir: string,
   taskId: string,
   staleAfterMs: number = DEFAULT_STALE_AFTER_MS,
   observe?: AdmissionObserver,
+  reclaimDeadOwnerImmediately = false,
 ): CreationAdmission {
   const dir = admissionDir(storageDir);
   const path = join(dir, `${taskId}.lock`);
@@ -791,10 +798,10 @@ export function acquireCreationAdmission(
   let startId: string;
   try { startId = processStartId(process.pid); } catch { return noAdmission('error'); }
   const token = randomUUID();
-  const lifetime = acquireLifetimeTicket(dir, taskId, token, staleAfterMs, observe, startId);
+  const lifetime = acquireLifetimeTicket(dir, taskId, token, staleAfterMs, observe, startId, reclaimDeadOwnerImmediately);
   if (!lifetime.held) return noAdmission(lifetime.reason);
   let admission: CreationAdmission;
-  try { admission = acquireUnderLifetime(storageDir, taskId, staleAfterMs, token, observe, startId); }
+  try { admission = acquireUnderLifetime(storageDir, taskId, staleAfterMs, token, observe, startId, reclaimDeadOwnerImmediately); }
   catch { lifetime.release(); return noAdmission('error'); }
   if (!admission.acquired) { lifetime.release(); return admission; }
   let released = false;
@@ -811,7 +818,7 @@ export function acquireCreationAdmission(
 
 function acquireUnderLifetime(
   storageDir: string, taskId: string, staleAfterMs: number, token: string, observe?: AdmissionObserver,
-  startId?: string,
+  startId?: string, reclaimDeadOwnerImmediately = false,
 ): CreationAdmission {
   const dir = admissionDir(storageDir);
   const lockPath = join(dir, `${taskId}.lock`);
@@ -855,7 +862,7 @@ function acquireUnderLifetime(
   } catch {
     return noAdmission('busy');
   }
-  if (!stale || !observed) return noAdmission('busy');
+  if ((!stale && !reclaimDeadOwnerImmediately) || !observed) return noAdmission('busy');
 
   // 陈旧回收前必须**证明旧持有者已死**。仅凭 mtime 判定会让「事件循环被阻塞但进程存活」
   // 的持有者被单方面易主，两个实例就会同时为同一张卡创建会话。

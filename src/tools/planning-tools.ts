@@ -4,7 +4,7 @@ import { checkRegisteredWorktree } from '../services/worktree-binding.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
 import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
-import { canonicalDigest, type ArtifactRef, type ContractArtifactStore, type PolicyBody } from '../domain/execution-contract.js';
+import { canonicalDigest, type ArtifactRef, type ContractArtifactStore, type PolicyBody, type VerificationScope } from '../domain/execution-contract.js';
 // src/tools/planning-tools.ts
 import { defineTool, ToolArgsError, validateJsonSchemaValue, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -135,6 +135,11 @@ interface SemanticDraft {
   acceptance: string[];
   designDecisions?: string[];
   testing: string;
+  verificationScopes?: Array<{
+    acceptanceIndex: number;
+    scope: Exclude<VerificationScope, { kind: 'repository' }> | Omit<Extract<VerificationScope, { kind: 'repository' }>, 'constraintIndex'>;
+    requiredCheck?: { runner: string; source: string; argv: string[] };
+  }>;
   existingRunner?: NonNullable<PlanningChecklist['tddPlan']>['existingRunner'];
   runnerUnavailable?: NonNullable<PlanningChecklist['tddPlan']>['unavailable'];
   docsOnly?: boolean;
@@ -550,6 +555,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           acceptance: { type: 'array', required: true, items: { type: 'string' }, description: 'One user-verifiable criterion per item' },
           designDecisions: { type: 'array', items: { type: 'string' }, description: 'Applicable design and interaction decisions' },
           testing: { type: 'string', required: true, description: 'User testing requirements and observed project methods' },
+          verificationScopes: { type: 'array', items: { type: 'json' }, description: 'Bind known verification targets to the zero-based acceptanceIndex. Each entry is {acceptanceIndex, scope:{kind:"files",repoIndex,cwd,files:[repository-relative paths]}} or {acceptanceIndex,scope:{kind:"go-packages",repoIndex,cwd,packages:["./path"]}}. For an explicitly user-required whole-repo check use {acceptanceIndex,scope:{kind:"repository",repoIndex,cwd},requiredCheck:{runner,source,argv}}. Repo indexes are zero-based. Omit when exact targets cannot yet be established.' },
           existingRunner: { type: 'json', description: 'Existing method only: {runner,command:string[],source:"<relative path>#<anchor>",testPattern:string[],evidence:string[]}; e.g. package.json#scripts.test or a JSON argv declaration file.json#methods.verify' },
           runnerUnavailable: { type: 'json', description: 'Unresolved method, {reason,evidence:string[]}. Saves a draft only, cannot be approved to start.' },
           docsOnly: { type: 'boolean', description: 'Only when the work is documentation-only' },
@@ -862,6 +868,26 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                   layer: { type: 'string', required: true },
                   method: { type: 'string', required: true, enum: ['automated', 'docs-only', 'approved-gap'] },
                   gapId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+                  scope: { description: 'Optional user-approved verification boundary. Bind exact Vitest files or Go packages for the affected scope. Use repository only for a separate user-required whole-repository check.', oneOf: [
+                    { type: 'object', additionalProperties: false, properties: {
+                      kind: { type: 'string', required: true, enum: ['files'] },
+                      repoIndex: { type: 'integer', required: true },
+                      cwd: { type: 'string', required: true },
+                      files: { type: 'array', required: true, items: { type: 'string' } },
+                    } },
+                    { type: 'object', additionalProperties: false, properties: {
+                      kind: { type: 'string', required: true, enum: ['go-packages'] },
+                      repoIndex: { type: 'integer', required: true },
+                      cwd: { type: 'string', required: true },
+                      packages: { type: 'array', required: true, items: { type: 'string' } },
+                    } },
+                    { type: 'object', additionalProperties: false, properties: {
+                      kind: { type: 'string', required: true, enum: ['repository'] },
+                      repoIndex: { type: 'integer', required: true },
+                      cwd: { type: 'string', required: true },
+                      constraintIndex: { type: 'integer', required: true },
+                    } },
+                  ] },
                 },
               },
             },
@@ -1346,7 +1372,43 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         // Research paths alone may be saved for clarification, never as a single-repo proposal.
         const missingDecisions = !frozen.targetRepos && (frozen.targetRepoPaths?.length ?? 0) > 1;
         if (!executionContract && resolveChecklistDeliveryBranch(frozen) && !unresolvedMethod && !missingDecisions) {
-          frozen.policyCandidate = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null, additionalBaselines);
+          const proposed = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null, additionalBaselines);
+          const scopes = semanticDraft ? (args.draft as SemanticDraft).verificationScopes : undefined;
+          if (scopes === undefined) frozen.policyCandidate = proposed;
+          else {
+            if (!Array.isArray(scopes)) throw new ToolArgsError(['draft.verificationScopes must be an array']);
+            const runnerConstraints = [...proposed.runnerConstraints];
+            const runnerConstraintKinds = [...(proposed.runnerConstraintKinds ?? [])];
+            const requirements = scopes.map((entry, index) => {
+              const base = Number.isSafeInteger(entry?.acceptanceIndex) ? proposed.verificationRequirements[entry.acceptanceIndex] : undefined;
+              if (!base || base.method !== 'automated' || !entry.scope || typeof entry.scope !== 'object') {
+                throw new ToolArgsError([`draft.verificationScopes[${index}] must reference an automated acceptance criterion and provide its scope`]);
+              }
+              if (entry.scope.kind !== 'repository') return { ...base, scope: entry.scope };
+              const check = entry.requiredCheck;
+              if (!check || typeof check.runner !== 'string' || !check.runner.trim() || typeof check.source !== 'string'
+                || !check.source.trim() || !Array.isArray(check.argv) || !check.argv.length
+                || check.argv.some(arg => typeof arg !== 'string' || !arg.trim())) {
+                throw new ToolArgsError([`draft.verificationScopes[${index}].requiredCheck must name the exact user-required runner, source and argv`]);
+              }
+              const command = canonicalDigest(check.argv);
+              if (!(check.runner === 'vitest' && command === canonicalDigest(['vitest', 'run'])
+                || check.runner === 'go' && command === canonicalDigest(['go', 'test', '-json', './...']))) {
+                throw new ToolArgsError([`draft.verificationScopes[${index}].requiredCheck needs a supported whole-repository test: vitest run or go test -json ./.... Keep any other explicit gate in the approved policy and project method.`]);
+              }
+              const constraintIndex = runnerConstraints.length;
+              runnerConstraints.push(`runner=${check.runner}; source=${check.source}; command=${JSON.stringify(check.argv)}`);
+              runnerConstraintKinds.push('user-requirement');
+              return { ...base, layer: 'repository', scope: { ...entry.scope, constraintIndex } };
+            });
+            const focused = new Set(requirements.filter(requirement => requirement.scope.kind !== 'repository').map(requirement => requirement.targetId));
+            const candidate: PolicyBody = { ...proposed, runnerConstraints, runnerConstraintKinds, verificationRequirements: [
+              ...proposed.verificationRequirements.filter(requirement => !focused.has(requirement.targetId)), ...requirements,
+            ] };
+            const errors = validatePolicyCandidateForChecklist(candidate, frozen, target.targetDir, preflightResult?.baseline?.sha ?? null, additionalBaselines);
+            if (errors.length) throw new ToolArgsError(errors);
+            frozen.policyCandidate = candidate;
+          }
           delete frozen.startApprovalRef;
         }
         if (frozen.executionContract) {

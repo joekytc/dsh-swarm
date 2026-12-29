@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { runtimeTargetKey } from '../domain/runtime-execution.js';
 
 export async function withTaskOwnership(logFile: string, taskId: string, operation: () => Promise<void>): Promise<void> {
-  const owner = acquireCreationAdmission(join(dirname(logFile), 'task-runs'), taskId);
+  // Only a proven-dead owner bypasses the age gate; malformed artifacts retain their stale grace.
+  const owner = acquireCreationAdmission(join(dirname(logFile), 'task-runs'), taskId, undefined, undefined, true);
   if (!owner.acquired) {
     if (owner.reason !== 'busy') logToFile(logFile,
       '[task-owner] task=' + taskId + ' ownership unavailable: ' + owner.reason + '; check shared storage and session admission before retry');

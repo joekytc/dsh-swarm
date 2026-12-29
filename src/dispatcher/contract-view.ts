@@ -1,6 +1,6 @@
 import { publicationAction } from '../domain/kanban-recovery.js';
 import { pendingGreenRecords } from '../domain/contract-budget.js';
-import { approvedRepoBindings, greenSelectionIssue, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, greenSelectionIssue, resolveContract, scopeNotice } from '../domain/contract-policy.js';
 import { canonicalizeAuthorizationPath } from './target-repo.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
@@ -291,7 +291,8 @@ function policyTargetSummary(policy: PolicyBody): string {
   const verification = policy.verificationRequirements.length === 0
     ? 'none declared'
     : policy.verificationRequirements
-      .map(requirement => `- targetId=${requirement.targetId}; layer=${requirement.layer}`)
+      .map(requirement => `- targetId=${requirement.targetId}; layer=${requirement.layer}`
+        + (requirement.scope ? `; scope=${JSON.stringify(requirement.scope)}` : ''))
       .join('\n');
   return `approved targets:\n${targets}\nverification requirements:\n${verification}`;
 }
@@ -853,6 +854,15 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     : null;
   if (acceptedDelivery && 'ok' in acceptedDelivery) return acceptedDelivery;
   const acceptedReviews = acceptedDelivery ? [artifactReviewEntry(acceptedDelivery.review)] : [];
+  const acceptedTarget = acceptedDelivery?.review.target;
+  if (acceptedTarget?.kind === 'delivery') {
+    const evidence = selectCurrentReviewEvidence(state, task.chainId, acceptedTarget.taskId, acceptedTarget.policyRef, acceptedTarget.planRef);
+    for (const assessment of evidence?.assessments ?? []) {
+      const notice = scopeNotice(assessment);
+      if (notice) acceptedReviews.push(entry(`assessment:${assessment.id}`,
+        `最终总结提醒，验收范围外的断言失败：${notice}`, [`run:${assessment.runId}`], 'system'));
+    }
+  }
   const tddOrderAssessment = (() => {
     if (role !== 'dt' || !reviewTarget || !('target' in reviewTarget)
       || reviewTarget.target.kind !== 'delivery') return null;
