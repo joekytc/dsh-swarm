@@ -3,7 +3,7 @@ import { afterAll, describe, it, expect, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { recallMemoryIndex, recallLearningIndex, recallDocIndex, searchChecklists } from '../../src/wiki/memory-recall.js';
+import { recallMemoryIndex, recallLearningIndex, recallDocIndex, searchChecklists, searchChecklistsResult } from '../../src/wiki/memory-recall.js';
 import { resolvePlanningRepoTarget } from '../../src/domain/planning-repo-target.js';
 
 type SearchResult = { path: string; title: string; score: number; mtime: number };
@@ -130,6 +130,25 @@ describe('memory-recall (KB 只读检索)', () => {
     const wiki = wikiOf(async () => [{ path: 'wiki/queries/checklists/req-1.md', title: '【需求】r', score: 1, mtime: 1 }]);
     const c = await searchChecklists(wiki, 'wiki/queries/checklists/');
     expect(c).toEqual(['wiki/queries/checklists/req-1.md']);
+  });
+  it('searchChecklistsResult: timeout/unavailable is not a false "no checklist"', async () => {
+    vi.useFakeTimers();
+    try {
+      const wiki = wikiOf(() => new Promise<SearchResult[]>(() => {}));
+      const pending = searchChecklistsResult(wiki, 'projects/');
+      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await pending).toEqual({ ok: false, reason: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('searchChecklistsResult: retries a transient failure once; genuine empty still succeeds empty', async () => {
+    const search = vi.fn(async (): Promise<SearchResult[]> => []);
+    search.mockRejectedValueOnce(new Error('kb-unreachable'));
+    const outcome = await searchChecklistsResult(wikiOf(search), 'projects/');
+    expect(outcome).toEqual({ ok: true, paths: [] });
+    expect(search).toHaveBeenCalledTimes(2);
   });
   it('recallMemoryIndex 转发 kbMode（生产路径，审查 M6）', async () => {
     const wiki = wikiOf(async () => [

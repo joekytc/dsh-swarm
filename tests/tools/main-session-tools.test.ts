@@ -642,6 +642,34 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
     } finally { planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('kanban_route: KB 检索失败/超时 → checklist-search-unavailable，不误报 no-checklist', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-search-fail-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      let calls = 0;
+      const ctx = {
+        get(key: string) {
+          if (key === 'tools') return { register(def: { name?: string }) { registry.push(def as never); return () => {}; } };
+          if (key === 'kanban') return { service: svc };
+          if (key === 'wiki') return { search: async () => { calls += 1; throw new Error('kb-timeout'); } };
+          return undefined;
+        },
+      } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      planningBySession.delete('session_main');
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/x' } } } }) as {
+        reason?: string; recovery?: string; checklistCandidates?: unknown[]; guidance?: string;
+      };
+      expect(res.reason).toBe('checklist-search-unavailable');
+      expect(res.recovery).toBe('retry');
+      expect(res.checklistCandidates).toEqual([]);
+      expect(res.guidance).toContain('不要重建');
+      expect(calls).toBe(2);
+    } finally { planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('快乐路径：workspaceDir 已有值 → 不调 resolveOrCreateWorkspace（无多余弹 ask、不回写）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-rc5-'));
     try {

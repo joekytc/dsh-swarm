@@ -26,7 +26,7 @@ import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution
 import { reviewDeliveryTarget } from '../domain/current-review-evidence.js';
 import { resolveDtDeliveryTask, resolveDtReviewRepoRoots } from '../domain/dt-recheck.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
-import { taskIdFromRoleSessionId } from '../domain/session-rotation.js';
+import { hostSessionId, taskIdFromRoleSessionId } from '../domain/session-rotation.js';
 import { shellSkipsGitHooks, evaluateInlineScript, evaluateShellCommand, type ShellGuardVerdict } from '../domain/command-effect.js';
 import { powerShellSkipsGitHooks, evaluatePowerShellCommand } from '../domain/powershell-effect.js';
 import { brandScopedTool, registerScopedToolIdempotent } from './scoped-tool-registration.js';
@@ -649,13 +649,16 @@ export function buildCompletedRoleSessionGuard(
   return (execution) => {
     const agent = execution.agent as { id?: unknown; session?: { header?: { id?: unknown; parentSession?: unknown; cwd?: unknown } } } | undefined;
     const header = agent?.session?.header;
-    const ownId = typeof agent?.id === 'string' ? agent.id : header?.id;
-    const parentId = header?.parentSession;
+    const rawOwnId = typeof agent?.id === 'string' ? agent.id : header?.id;
+    const rawHeaderId = typeof header?.id === 'string' ? header.id : undefined;
+    const ownId = hostSessionId(typeof rawOwnId === 'string' ? rawOwnId : '');
+    const headerId = hostSessionId(rawHeaderId);
+    const parentId = hostSessionId(typeof header?.parentSession === 'string' ? header.parentSession : '');
     const roleSession = [ownId, parentId].find((id) => typeof id === 'string' && /^kbn-t_/.test(id)) as string | undefined;
     const marker = getSessionComposition(agent);
     const markerTaskId = marker && typeof marker === 'object' ? marker.taskId : undefined;
     const roleTaskId = taskIdFromRoleSessionId(roleSession);
-    if (typeof agent?.id === 'string' && typeof header?.id === 'string' && agent.id.startsWith('kbn-') && header.id.startsWith('kbn-') && agent.id !== header.id) {
+    if (ownId?.startsWith('kbn-') && headerId?.startsWith('kbn-') && ownId !== headerId) {
       return 'permission denied: conflicting role session identity';
     }
     if (roleSession && !roleTaskId) return 'permission denied: unknown role session identity';
@@ -702,7 +705,7 @@ export function buildCompletedRoleSessionGuard(
       const targetKey = runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id });
       const current = taskState.runtime.currentByTarget.get(targetKey);
       const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
-      const sessionId = typeof header?.id === 'string' ? header.id : task.sessionId;
+      const sessionId = hostSessionId(typeof header?.id === 'string' ? header.id : '') ?? task.sessionId;
       const attempt = current?.attemptId
         ? [...taskState.runtime.attempts.values()].find(candidate =>
           runtimeAttemptKey(candidate.identity) === runtimeAttemptKey({

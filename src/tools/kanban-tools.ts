@@ -16,6 +16,7 @@ import type { BoardState, TaskMode, Role, Task } from '../domain/types.js';
 import { roleForTask, resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { runtimeTargetKey, type PhaseCardAdmission, type RuntimePhase } from '../domain/runtime-execution.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
+import { hostSessionId } from '../domain/session-rotation.js';
 import { noteToolFailure } from './tool-failure-context.js';
 export type { ToolCaller } from './tool-caller.js';
 
@@ -58,8 +59,9 @@ async function phaseAdmissionFor(
   if (typeof exec?.callId !== 'string' || !exec.callId.trim()) {
     throw new Error('permission denied: the current host tool call identity is unavailable; a V2 stage card needs a real callId');
   }
-  const sessionId = (exec.agent as { session?: { header?: { id?: unknown } } } | undefined)?.session?.header?.id;
-  if (typeof sessionId !== 'string' || !sessionId.trim()) {
+  const rawSessionId = (exec.agent as { session?: { header?: { id?: unknown } } } | undefined)?.session?.header?.id;
+  const sessionId = hostSessionId(typeof rawSessionId === 'string' ? rawSessionId : '');
+  if (!sessionId) {
     throw new Error('permission denied: the host execution session identity is unavailable');
   }
   const callId = exec.callId;

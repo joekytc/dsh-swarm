@@ -72,7 +72,9 @@ describe('role /resume command registration', () => {
     ]);
     const kanban = { snapshotSync: () => ({ tasks }) };
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_1')).toBe('t_1');
+    expect(roleResumeTaskForSession(kanban as never, 'dsh:kbn-t_1')).toBe('t_1');
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2-r1')).toBe('t_2');
+    expect(roleResumeTaskForSession(kanban as never, 'dsh:kbn-t_2-r1')).toBe('t_2');
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2')).toBeNull();
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_2-r2')).toBeNull();
     expect(roleResumeTaskForSession(kanban as never, 'kbn-t_old')).toBe('t_3');

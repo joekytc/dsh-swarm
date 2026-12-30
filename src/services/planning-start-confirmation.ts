@@ -6,7 +6,7 @@ import { requestPlanningPolicyApproval, verifyPlanningPolicyApproval, type UserQ
 import { approvedWorktreePath, planWorktreeMoves } from './worktree-bootstrap.js';
 import { isPathInside } from '../dispatcher/target-repo.js';
 import { readRunnerScanArtifact } from './tdd-plan-preflight.js';
-import { originTrackingRef } from '../domain/branch-name.js';
+import { baseCommitRefCandidates, originTrackingRef } from '../domain/branch-name.js';
 import { execFileSync } from 'node:child_process';
 
 export interface PlanningStartProof {
@@ -48,11 +48,19 @@ function liveRepositoryDrift(policy: PolicyBody): string | null {
       const git = (...args: string[]) => execFileSync('git', ['-C', repo.repoDir, ...args],
         { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
       const base = branchSemanticsOf(repo)?.baseBranch;
-      const tracking = originTrackingRef(base);
-      if (tracking && approvedWorktreePath(repo)) {
-        if (!repo.baselineSha || git('rev-parse', '--verify', '--end-of-options', tracking + '^{commit}') !== repo.baselineSha) {
-          return 'planning-baseline-review-required';
+      if (approvedWorktreePath(repo)) {
+        // Worktree execution checks out baselineSha itself; the main checkout's
+        // current branch is not part of the contract. Prove the approved base
+        // ref still resolves to that exact commit instead of demanding a
+        // master checkout (a bare `master` base used to fail here).
+        let actual: string | null = null;
+        for (const ref of baseCommitRefCandidates(base)) {
+          try {
+            actual = git('rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}');
+            break;
+          } catch { /* try the next candidate ref */ }
         }
+        if (!repo.baselineSha || actual !== repo.baselineSha) return 'planning-baseline-review-required';
         continue;
       }
       if (git('symbolic-ref', '--quiet', '--short', 'HEAD') !== base) return 'planning-branch-changed';
@@ -164,7 +172,8 @@ export async function inspectPlanningStart(input: PlanningStartInput): Promise<P
     if (raw.draftDigest !== canonicalDigest(planningDraftSnapshot(input.checklist))
       || canonicalDigest(raw.checklist) !== canonicalDigest(checkpoint) || !input.checklist.executionContract) return { failure: 'checkpoint-mismatch' };
     const contract = input.checklist.executionContract;
-    if (contract.policy.body.additionalRepos?.length || originTrackingRef(contract.policy.body.repo.baseBranch)) {
+    if (contract.policy.body.additionalRepos?.length || originTrackingRef(contract.policy.body.repo.baseBranch)
+      || approvedWorktreePath(contract.policy.body.repo)) {
       const drift = liveRepositoryDrift(contract.policy.body);
       if (drift) return { failure: drift };
     }

@@ -29,4 +29,21 @@ describe('D revision owner notice', () => {
       id: 'other-session', session: { header: { id: 'owner-session' } }, followup: vi.fn(),
     }) }, 'owner-session', notice)).toBe(false);
   });
+
+  it('finds the owner agent when Mira exposes the session as `dsh:<id>`', () => {
+    const followup = vi.fn();
+    const agent = { id: 'dsh:owner-session', session: { header: { id: 'dsh:owner-session' } }, followup };
+    expect(notifyRevisionApprovalOwner({
+      get: (id: string) => id === 'dsh:owner-session' ? agent : undefined,
+    }, 'owner-session', notice)).toBe(true);
+    expect(followup).toHaveBeenCalledTimes(1);
+
+    const plain = { id: 'owner-session', session: { header: { id: 'owner-session' } }, followup: vi.fn() };
+    expect(notifyRevisionApprovalOwner({
+      get: (id: string) => id === 'owner-session' ? plain : undefined,
+    }, 'dsh:owner-session', notice)).toBe(true);
+    expect(notifyRevisionApprovalOwner({
+      get: () => ({ id: 'dsh:other-session', session: { header: { id: 'dsh:other-session' } }, followup: vi.fn() }),
+    }, 'owner-session', notice)).toBe(false);
+  });
 });

@@ -133,6 +133,14 @@ describe('trusted planning scan journal', () => {
   it('requires an authenticated top-level execution session rather than logical route key', () => {
     const exec = (session: unknown) => ({ agent: { session } }) as never;
     expect(planningSessionPrincipal(exec({ id: 'actual-main', header: { origin: 'user', delegationDepth: 0 } }))).toBe('actual-main');
+    expect(planningSessionPrincipal(exec({
+      id: 'dsh:actual-main',
+      header: { id: 'dsh:actual-main', origin: 'user', delegationDepth: 0 },
+    }))).toBe('actual-main');
+    expect(() => planningSessionPrincipal(exec({
+      id: 'dsh:actual-main',
+      header: { id: 'dsh:other-main', origin: 'user', delegationDepth: 0 },
+    }))).toThrow(/context/);
     for (const session of [undefined, { id: 'session_main', header: {} }, { id: 'child', header: { origin: 'subagent' } }, { id: 'child', header: { delegationDepth: 1 } }, { id: 'unknown' }]) {
       expect(() => planningSessionPrincipal(exec(session))).toThrow(/context/);
     }

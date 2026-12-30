@@ -45,7 +45,7 @@ import {
   type ContractProductionInput,
 } from './contract-production.js';
 import { ContractPublicationService, verifyCompletedW3Publication } from './contract-publication.js';
-import { queueCardRevision } from './card-revision-approval.js';
+import { queueCardRevisionAnswer } from './card-revision-approval.js';
 import { notifyRevisionApprovalOwner } from './revision-notice.js';
 import { verificationFailureDiagnostic } from './verification-diagnostic.js';
 
@@ -336,7 +336,7 @@ export class KanbanProvider extends Service {
       ...(role === 'd' ? {
         verifyDItems: input => this.verifyDItems(input),
       } : {}),
-      onRevisionRequested: input => queueCardRevision(this.service, input.taskId, input.candidateId),
+      onRevisionRequested: input => queueCardRevisionAnswer(this.service, input.taskId, input.candidateId),
       readRunOutput: async ({ runId, stream, ref, caller }) => {
         const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
         if (!artifacts?.readOutput) throw new Error('run output reader unavailable');

@@ -28,6 +28,7 @@ import { createCapabilityInstaller } from '../services/capability-installer.js';
 import { OCR_PACKAGE, OCR_PACKAGE_VERSION } from '../services/ocr-cli.js';
 import { PRESET_IDS } from '../roles/preset-installer.js';
 import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
+import { hostSessionId } from '../domain/session-rotation.js';
 import { verifyPlanningEvidence } from '../services/planning-evidence-verifier.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
@@ -236,9 +237,11 @@ export interface PlanningExecContext {
 /** Resolve persistence ownership from the executing top-level agent, after caller authorization. */
 export function planningSessionPrincipal(exec?: { agent?: { session?: unknown } }): string {
   const session = exec?.agent?.session as { id?: unknown; header?: { id?: unknown; origin?: unknown; delegationDepth?: unknown } } | undefined;
-  const id = session?.header?.id ?? session?.id;
-  if (!session?.header || typeof id !== 'string' || !id.trim() || id === 'session_main'
-    || (typeof session.id === 'string' && session.header.id !== undefined && session.id !== session.header.id)
+  const headerId = hostSessionId(typeof session?.header?.id === 'string' ? session.header.id : '');
+  const bodyId = hostSessionId(typeof session?.id === 'string' ? session.id : '');
+  const id = headerId ?? bodyId;
+  if (!session?.header || !id || id === 'session_main'
+    || (bodyId !== null && headerId !== null && bodyId !== headerId)
     || session.header.origin === 'subagent' || (session.header.delegationDepth !== undefined && session.header.delegationDepth !== 0)) {
     throw new Error('[runner-scan-pending-context] Authenticated top-level execution session is required');
   }

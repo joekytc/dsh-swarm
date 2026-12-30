@@ -1,3 +1,5 @@
+import { hostSessionId } from '../domain/session-rotation.js';
+
 /**
  * Explicit swarm activation for sessions outside the `swarm` preset.
  *
@@ -23,7 +25,7 @@ export function isTopLevelConversationAgent(agent: unknown): boolean {
   if (!header || typeof header !== 'object') return false;
   if (header.origin === 'subagent') return false;
   if (header.delegationDepth !== undefined && header.delegationDepth !== 0) return false;
-  const sessionId = typeof header.id === 'string' ? header.id : '';
+  const sessionId = hostSessionId(typeof header.id === 'string' ? header.id : '') ?? '';
   if (sessionId.startsWith('kbn-')) return false;
   const preset = typeof (header as { agentPreset?: unknown }).agentPreset === 'string' ? (header as { agentPreset: string }).agentPreset : '';
   if (preset.startsWith('kanban-') || preset === 'dt' || preset === 'pt') return false;

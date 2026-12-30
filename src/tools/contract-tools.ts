@@ -16,7 +16,7 @@ import type { BoardState, Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 import { runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
-import { isTaskSessionIncarnation } from '../domain/session-rotation.js';
+import { hostSessionId, isTaskSessionIncarnation } from '../domain/session-rotation.js';
 
 export interface ContractExecutionFactoryInput {
   taskId: string;
@@ -142,7 +142,7 @@ function sessionIdentity(exec: ToolExecContext | undefined, boundTaskId: string)
   const agentCwd = typeof header['cwd'] === 'string' && header['cwd'].trim()
     ? header['cwd'].trim()
     : null;
-  return { sessionId, agentCwd };
+  return { sessionId: hostSessionId(sessionId) ?? sessionId, agentCwd };
 }
 
 export function kanbanVerifyTool(deps: ContractToolDeps) {
@@ -227,7 +227,7 @@ function scopedTask(state: BoardState, caller: ToolCaller): Task {
 function requestRevisionTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_request_tdd_revision',
-    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Submit failureEvidence, impact, reason and candidate: {version: 1, planBody, policyBody?}. Use a complete PlanBody with unambiguous repository-relative source paths. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. End this turn after submission. The system opens Ask Me in this D session. Only the user can approve.',
+    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Submit failureEvidence, impact, reason and candidate: {version: 1, planBody, policyBody?}. Use a complete PlanBody with unambiguous repository-relative source paths. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. This tool opens Ask Me in this D session and waits for the human decision; after it returns, end this turn. If approved, the system applies the amendment and resumes this same D card after the turn ends. Only the user can approve.',
     parameters: {
       // §4.4 tool table: 失效证据、可行候选、影响及理由.
       failureEvidence: { type: 'string', required: true },
@@ -323,7 +323,7 @@ function requestRevisionTool(deps: ContractToolDeps) {
         ownerNoticeQueued: false,
         cardApprovalQueued,
         guidance: cardApprovalQueued
-          ? 'End this turn now. The system opens Ask Me in this D session when idle. Only a verified user approval resumes this card.'
+          ? 'The Ask Me decision in this D session has resolved. End this turn now. If the user approved, the system applies the amendment and resumes this same D card after the turn ends; if declined or timed out, D stays blocked.'
           : 'Keep D blocked. Reopen this D session or use /resume here to show Ask Me again. The command cannot approve.',
       } as unknown as JsonValue;
     },

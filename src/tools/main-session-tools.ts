@@ -24,7 +24,7 @@ import { buildSpecCardTools } from './spec-card-tools.js';
 import { buildPlanningTools, planningSessionPrincipal } from './planning-tools.js';
 import { handlePlanRoute, handleOpenspecRoute, handleLearningRoute, parsePrefix, type OpenspecPlanningInput } from '../routes/prefix-router.js';
 import { sendChainReport, createSender, parseSendRequest, resolveReportChainId, DSH_IM_MISSING_PREFIX, DSH_IM_MISSING_GUIDANCE, type ReportVariant } from '../services/im-delivery.js';
-import { recallMemoryIndex, searchChecklists } from '../wiki/memory-recall.js';
+import { recallMemoryIndex, searchChecklistsResult } from '../wiki/memory-recall.js';
 import { buildPlanningGuidance } from '../routes/planning-driver.js';
 import { detectDefaultBranch } from '../dispatcher/git-default-branch.js';
 import { resolveOrCreateWorkspace } from '../dispatcher/workspace-attach.js';
@@ -32,6 +32,7 @@ import { planningRepoSlugs, resolvePlanningRepoTarget } from '../domain/planning
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
 import { activeSessionPresetOf, sessionPresetOf } from '../dispatcher/session-preset.js';
 import { onMainSessionActivated } from './main-session-activation.js';
+import { hostSessionId } from '../domain/session-rotation.js';
 import { checklistIdentityOf, checklistMatchesRequest, parseChecklistJson, formatChecklistBody, resolveChecklistBaseBranch, unresolvedPrdErrors, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { requestPlanningStart, inspectPlanningStart, planningDraftSnapshot } from '../services/planning-start-confirmation.js';
 import { replaceTemporaryChecklist, withPlanningChecklistWrite } from '../services/planning-checklist-io.js';
@@ -78,8 +79,9 @@ export const planningBySession = new Map<string, PlanningContext>();
 
 function planningCacheKey(exec?: { agent?: { session?: unknown } }): string {
   const session = exec?.agent?.session as { id?: unknown; header?: { id?: unknown } } | undefined;
-  const id = session?.header?.id ?? session?.id;
-  if (id === undefined || id === 'session_main') return 'session_main';
+  const id = hostSessionId(typeof session?.header?.id === 'string'
+    ? session.header.id : typeof session?.id === 'string' ? session.id : '');
+  if (id === null || id === 'session_main') return 'session_main';
   return planningSessionPrincipal(exec);
 }
 
@@ -392,8 +394,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         throw new Error('permission denied: runtime continuation is top-level user only');
       }
       const agent = exec.agent as { session?: { header?: { id?: unknown } } };
-      const sessionId = agent.session?.header?.id;
-      if (typeof sessionId !== 'string' || !sessionId) {
+      const rawSessionId = agent.session?.header?.id;
+      const sessionId = hostSessionId(typeof rawSessionId === 'string' ? rawSessionId : '');
+      if (!sessionId) {
         throw new Error('permission denied: the current top-level session identity is unavailable');
       }
       let proof: RuntimeUserInputProof | null = runtimeUserInput.resolve(sessionId, exec.callId, 'kanban_continue');
@@ -1076,9 +1079,21 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         || stored?.checklist?.requirementName
         || '';
       let candidates: string[] = [];
+      let searchFailure: 'timeout' | 'unavailable' | null = null;
       try {
-        candidates = await searchChecklists(wiki, kbMode === 'local' ? LOCAL_CHECKLIST_PREFIX : (configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'));
-      } catch { /* KB 不可达/搜索失败 → 候选为空，走两条路皆空分支 */ }
+        const searched = await searchChecklistsResult(wiki, kbMode === 'local' ? LOCAL_CHECKLIST_PREFIX : (configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'));
+        if (searched.ok) candidates = searched.paths;
+        else searchFailure = searched.reason;
+      } catch { searchFailure = 'unavailable'; }
+      if (searchFailure) {
+        // A failed KB search is NOT evidence that no checklist exists. Tell the
+        // model to retry instead of re-saving or re-clarifying the requirement.
+        return {
+          kind: 'openspec', approved: false, reason: 'checklist-search-unavailable', recovery: 'retry',
+          checklistCandidates: [],
+          guidance: `\n知识库清单检索暂不可用（${searchFailure}），无法确认清单是否存在；本次未创建链、规格卡或任务。\n处理步骤：\n1. 不要重建、覆盖或重新保存清单；\n2. 稍等后在原会话重新发送 ${routes.openspec} 重试一次；\n3. 若连续失败，报告知识库检索不可用并停止重试。\n`,
+        } as unknown as JsonValue;
+      }
       const parsedCandidates: Array<{ path: string; checklist: PlanningChecklist }> = [];
       let invalidMachineChecklist = false;
       for (const cpath of candidates) {
