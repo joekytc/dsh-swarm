@@ -5,5 +5,5 @@ type Verdict = {
     observedFiles?: string[];
     outside?: string[];
 };
-export declare function scopeReport(scope: VerificationScope, run: RunRecord, output: string, modulePath?: string): Verdict;
+export declare function scopeReport(scope: VerificationScope, run: RunRecord, output: string, modulePath?: string, requireExactFiles?: boolean): Verdict;
 export {};

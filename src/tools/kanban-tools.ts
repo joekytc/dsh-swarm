@@ -1,6 +1,6 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
-import { CompletionRejected, pendingPlanPublication, publicationAction, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
+import { CompletionRejected, recoverablePublication, publicationAction, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
 import { publicationInputErrors, recentRejections } from '../domain/role-contract.js';
 import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -272,7 +272,7 @@ class PreflightRejected extends Error {
 function completionRecovery(state: BoardState, task: Task | undefined, reason: string, fact?: { code: string; nextAction: string }, preflight?: CompletionPreflightResult) {
   const recovery = recoveryFor('kanban_complete', task, reason, fact);
   if (task?.status === 'running' && task.assignee === 'w' && recovery.code === 'outcome-unknown'
-    && pendingPlanPublication(state, task.id)) {
+    && recoverablePublication(state, task.id)) {
     return { ...recovery, nextAction: publicationAction(state, task), retryWhen: '原页可读且来源仍然有效' };
   }
   if (task?.status === 'running' && task.assignee === 'w' && state.contracts?.publications.has(task.id)) {
@@ -519,9 +519,9 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           await publish(args.taskId, args.content);
           exec?.signal?.throwIfAborted();
         }
-        const reconcile = role === 'w2' && verifyPublished && args.content === undefined
+        const reconcile = (role === 'w2' || role === 'w3') && verifyPublished && args.content === undefined
           && caller.actor === 'w' && caller.boundTaskId === args.taskId && exec?.agent
-          && pendingPlanPublication(readBoardSnapshot(service), args.taskId);
+          && recoverablePublication(readBoardSnapshot(service), args.taskId)?.phase === role;
         let verified = false;
         if (reconcile && verifyPublished && exec) {
           const preview = await service.preflightCompletion(args.taskId, handoff, caller.actor, {

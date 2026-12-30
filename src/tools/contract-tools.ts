@@ -4,7 +4,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { isRunnerOnlyAmendment, resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
-import { latestRecordedCodeDigest, reviewOutputRestricted, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { redExecutionHistory, latestRecordedCodeDigest, reviewOutputRestricted, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type {
   ArtifactRef,
   ContractExecution,
@@ -65,7 +65,9 @@ function runFeedback(state: BoardState, request: RunRequest, runId: string) {
     if (category === 'true-test-failure') return 'Record the finding against the reviewed delivery with this run reference.';
     return 'Cite this run in the review and independently assess the approved scope and assertions.';
   })();
-  return { assessment: { runRef, category, nextAction } };
+  return { assessment: { runRef, category, nextAction,
+    caseCount: latest.caseCount, observedFiles: latest.observedFiles ?? null,
+    ...(request.origin === 'dt-recheck' ? { explanation: latest.explanation } : {}) } };
 }
 
 function recoveryCondition({ code, kind }: ContractFailure): string {
@@ -225,7 +227,7 @@ function scopedTask(state: BoardState, caller: ToolCaller): Task {
 function requestRevisionTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_request_tdd_revision',
-    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Submit failureEvidence, impact, reason and candidate: {version: 1, planBody, policyBody?}. Use a complete PlanBody with unambiguous repository-relative source paths. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. It notifies the owning top-level session to open Ask Me; this request never approves or resumes D.',
+    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Submit failureEvidence, impact, reason and candidate: {version: 1, planBody, policyBody?}. Use a complete PlanBody with unambiguous repository-relative source paths. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. End this turn after submission. The system opens Ask Me in this D session. Only the user can approve.',
     parameters: {
       // §4.4 tool table: 失效证据、可行候选、影响及理由.
       failureEvidence: { type: 'string', required: true },
@@ -304,24 +306,25 @@ function requestRevisionTool(deps: ContractToolDeps) {
           exact['failureEvidence'], exact['impact'], exact['reason'],
         ].join('\n'),
       }, caller.actor);
-      let ownerNoticeQueued = false;
+      let cardApprovalQueued = false;
       if (!alreadyRequested && deps.onRevisionRequested) {
         try {
-          ownerNoticeQueued = await deps.onRevisionRequested({
+          cardApprovalQueued = await deps.onRevisionRequested({
             chainId: task.chainId, taskId: task.id, candidateId: stored.id,
           });
         } catch {
-          ownerNoticeQueued = false;
+          cardApprovalQueued = false;
         }
       }
       return {
         candidateId: stored.id,
         artifact: stored.artifact,
         status: 'blocked-awaiting-approval',
-        ownerNoticeQueued,
-        guidance: ownerNoticeQueued
-          ? 'The owning top-level session received a system notice. It must open Ask Me for this exact candidate; this request itself is not approval.'
-          : 'The D card is blocked and the candidate is persisted, but the owning session could not be reached. Do not unblock D; the main session must open kanban_approve_tdd_revision for this exact candidate.',
+        ownerNoticeQueued: false,
+        cardApprovalQueued,
+        guidance: cardApprovalQueued
+          ? 'End this turn now. The system opens Ask Me in this D session when idle. Only a verified user approval resumes this card.'
+          : 'Keep D blocked. Reopen this D session or use /resume here to show Ask Me again. The command cannot approve.',
       } as unknown as JsonValue;
     },
   });
@@ -386,6 +389,8 @@ async function inspectContract(
         ? {
           reviewRuns,
           reviewAssessments,
+          redExecutionHistory: parent ? redExecutionHistory(index, task.chainId, parent,
+            resolved.value.policy.ref, resolved.value.plan.ref) : [],
           ...(reviewRuns.length === 0
             ? {
               nextAction: 'No current d-gate run is bound to the reviewed delivery. Read the card evidence and use kanban_dt_recheck for an approved automated item; never read plugin-private paths directly.',
@@ -601,7 +606,7 @@ function captureRedTool(deps: ContractToolDeps) {
 function dtRecheckTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_dt_recheck',
-    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Optional methodSourceRef may select an existing package test script or JSON methods.<name> argv declaration only when its source was approved as a project recommendation; the system validates the method and records actual argv. Arbitrary shell commands are rejected.',
+    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Omit methodSourceRef to run the approved argv. Use the returned assessment directly; raw test streams are restricted. Optional methodSourceRef may select an existing package test script or JSON methods.<name> argv declaration only when its source was approved as a project recommendation; the system validates the method and records actual argv. Arbitrary shell commands are rejected.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },

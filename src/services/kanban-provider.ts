@@ -45,6 +45,7 @@ import {
   type ContractProductionInput,
 } from './contract-production.js';
 import { ContractPublicationService, verifyCompletedW3Publication } from './contract-publication.js';
+import { queueCardRevision } from './card-revision-approval.js';
 import { notifyRevisionApprovalOwner } from './revision-notice.js';
 import { verificationFailureDiagnostic } from './verification-diagnostic.js';
 
@@ -335,7 +336,7 @@ export class KanbanProvider extends Service {
       ...(role === 'd' ? {
         verifyDItems: input => this.verifyDItems(input),
       } : {}),
-      onRevisionRequested: input => this.notifyRevisionApprovalOwner(input),
+      onRevisionRequested: input => queueCardRevision(this.service, input.taskId, input.candidateId),
       readRunOutput: async ({ runId, stream, ref, caller }) => {
         const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
         if (!artifacts?.readOutput) throw new Error('run output reader unavailable');
@@ -345,6 +346,9 @@ export class KanbanProvider extends Service {
         const run = state.contracts?.runs.get(runId);
         if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.chainId !== run?.chainId
           || run.taskId !== task.parents[0]) throw new Error('run is not bound to this DT review');
+        const active = state.contracts?.active.get(task.chainId);
+        if (!active?.planRef || !selectCurrentReviewEvidence(state, task.chainId, run.taskId, active.policyRef, active.planRef)
+          ?.runs.some(current => current.id === run.id)) throw new Error('review evidence changed');
         if (reviewOutputRestricted(state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
           ?.body.items.find(item => item.id === run.itemId))) {
           throw new Error('run output is not bound to an explicitly approved command item');
@@ -452,6 +456,8 @@ export class KanbanProvider extends Service {
         requestId: run.requestId,
         runId,
         assessment: assessment?.category ?? 'unknown',
+        caseCount: assessment?.caseCount ?? null,
+        observedFiles: assessment?.observedFiles?.slice() ?? null,
         ...(diagnostic ? {
           diagnostic,
           nextAction: (diagnostic.suites.length
@@ -521,9 +527,11 @@ export class KanbanProvider extends Service {
       } as unknown as import('@deepseek-ai/dsh-util-values').JsonValue;
     }
     return { ok: true, items, remainingItemIds, completeEligible: remainingItemIds.length === 0 && pending.size === 0,
+      ...(deliveryNextAction ? {} : { delivery: { taskId: input.task.id, worktree_dir: context.worktreeDir,
+        branch: context.branch, commit_hash: context.commitHash, greenRunRefsBoundOnCompletion: true } }),
       nextAction: deliveryNextAction
         ? `Requested items passed. ${deliveryNextAction}`
-        : 'Requested items passed. All automated items have GREEN evidence. Call kanban_complete for the formal delivery checks.' };
+        : 'Requested items passed. All automated items have GREEN evidence. Call kanban_complete for the formal delivery checks. Use the current delivery facts and descriptor. GREEN references bind automatically. Do not search plugin sources or private logs.' };
   }
 
   /**

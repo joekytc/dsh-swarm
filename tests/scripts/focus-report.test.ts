@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 it('counts calls separately from model steps, retaining missing results and mixed activity', () => {
   const events = [
@@ -81,4 +81,56 @@ it('pins the 0.5.8 role call labels and their reference counts', () => {
     sums.modelMs += sample.reference.modelMs.attributed;
   }
   expect(sums).toEqual({ calls: 510, tokens: 53_030_862, modelMs: 4_140_470 });
+});
+
+describe('offline delivery comparison', () => {
+  const run = (input: unknown) => JSON.parse(execFileSync(process.execPath,
+    ['scripts/delivery-report.mjs'], { input: JSON.stringify(input), encoding: 'utf8' }));
+  const evidence = (artifact: string) => ({
+    artifact, context: 'same-task-model-baseline', reviewer: 'independent-review',
+    results: ['button', 'isolation', 'regression', 'review', 'archive'].map(id =>
+      ({ id, artifact, outcome: 'pass', evidence: artifact + '/' + id })),
+  });
+  function sample() {
+    return {
+      requirements: ['button', 'isolation'], quality: ['regression', 'review', 'archive'],
+      context: 'same-task-model-baseline', candidate: evidence('new'),
+      direct: evidence('without-swarm'), baseline: evidence('old'),
+    };
+  }
+  it('requires both controls and preserves the approved denominator when evidence disappears', () => {
+    const input = sample();
+    expect(run(input).quality).toBe('passed');
+    input.candidate.results.shift();
+    expect(run(input)).toMatchObject({ quality: 'incomplete', candidate: { completed: 1, required: 2, unknown: ['button'] } });
+    expect(run({ ...sample(), direct: undefined }).quality).toBe('unverified');
+  });
+  it('rejects a disconnected entry even when all isolated component cases passed', () => {
+    const input = sample();
+    input.candidate.results[0]!.outcome = 'fail';
+    const result = run({ ...input, unitTests: { passed: 20, total: 20 }, completed: true, focus: 1 });
+    expect(result).toMatchObject({ candidate: { completed: 1, required: 2, failed: ['button'] },
+      quality: 'failed', eligibleForEfficiencyComparison: false, lostAgainstDirect: ['button'] });
+  });
+
+  it('never trades a regression for higher focus or a closed board', () => {
+    const input = sample();
+    input.candidate.results[2]!.outcome = 'fail';
+    expect(run({ ...input, focus: 1, completed: true })).toMatchObject({
+      quality: 'failed', candidate: { completion: 1 }, lostAgainstDirect: ['regression'],
+    });
+  });
+  it('rejects copied proof, duplicate results, unknown control quality and incomparable tasks', () => {
+    for (const mutate of [
+      (input: ReturnType<typeof sample>) => { input.candidate.results[0]!.artifact = 'old'; },
+      (input: ReturnType<typeof sample>) => { input.candidate.results.push(input.candidate.results[0]!); },
+      (input: ReturnType<typeof sample>) => { input.baseline.context = 'other'; },
+      (input: ReturnType<typeof sample>) => { input.direct.results[0]!.evidence = ''; },
+      (input: ReturnType<typeof sample>) => { input.candidate.results[1]!.outcome = 'skipped'; },
+    ]) {
+      const input = sample();
+      mutate(input);
+      expect(run(input).quality).not.toBe('passed');
+    }
+  });
 });

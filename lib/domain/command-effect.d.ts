@@ -34,6 +34,8 @@ export interface ShellGuardVerdict {
     kind?: 'git' | 'git-output' | 'write' | 'write-unknown' | 'opaque';
     detail?: string;
 }
+/** D may execute normal shell writes. Inspect only actual Git hook overrides. */
+export declare function shellSkipsGitHooks(command: string, depth?: number, disabled?: boolean): boolean;
 export declare function evaluateShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict;
 export declare function evaluateInlineScript(code: string, policy: ShellGuardPolicy, opts?: {
     slashComments?: boolean;

@@ -273,13 +273,15 @@ describe('ContractExecution', () => {
     expect(fixture.lastResolve?.command).toBe(`'pnpm' 'test' '--' '${SELECTED_TEST_FILE.replaceAll("'", "'\\''")}'`);
   });
 
-  it('runs a source-bound project test script within the approved file selection', async () => {
+  it.each(['npm', 'pnpm', 'yarn', 'bun', 'pnpm-exact', 'pnpm-wide', 'pnpm-missing'])('runs a source-bound %s project script within the approved file selection', async variant => {
+    const manager = variant.split('-')[0]!;
+    const measured = variant.startsWith('pnpm-');
     const fixture = createContractExecutionFixture();
     const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'contract-project-method-')));
     try {
       const manifestPath = join(worktree, 'package.json');
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'test:unit': 'vitest run && rm -rf .' },
       }));
       const sourceRef = 'package.json#scripts.test:unit';
@@ -298,7 +300,8 @@ describe('ContractExecution', () => {
       fixture.index.consumedApprovals.set(approval.id, canonicalDigest(approval));
       fixture.index.policies.set('policy-1:1', policy);
       const priorPlan = fixture.index.plans.get('plan-1:1')!;
-      const planBody = { ...priorPlan.body, policyRef };
+      const planBody = { ...priorPlan.body, policyRef, items: priorPlan.body.items.map(item =>
+        measured ? { ...item, verificationType: 'test' as const } : item) };
       const planRef = { ...priorPlan.ref, digest: canonicalDigest(planBody) };
       fixture.index.plans.set('plan-1:1', { ...priorPlan, ref: planRef, body: planBody });
       fixture.index.active.set('chain-1', { policyRef, planRef });
@@ -322,7 +325,7 @@ describe('ContractExecution', () => {
       expect(fixture.trace).not.toContain('execute');
 
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'pretest:unit': 'npm install', 'test:unit': 'vitest run' },
       }));
       const lifecycle = await execution.run(request);
@@ -331,21 +334,31 @@ describe('ContractExecution', () => {
       expect(fixture.trace).not.toContain('execute');
 
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'test:unit': 'vitest run' },
       }));
-      fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+      const file = variant === 'pnpm-missing' ? 'other.test.ts' : SELECTED_TEST_FILE;
+      const modules = [file, ...(variant === 'pnpm-wide' ? ['unrelated.test.ts'] : [])].map(name =>
+        ({ file: join(worktree, name), state: 'passed', errors: 0, cases: ['passed'] }));
+      const text = measured ? 'DSH_VITEST_REPORT ' + JSON.stringify({ reason: 'passed', unhandled: 0, modules }) : 'Tests: 1 passed';
+      fixture.setResult({ stdout: { text, truncated: false } });
 
       const record = runValue(await execution.run(request));
 
-      expect(record.argv).toEqual(['npm', 'run', 'test:unit', '--', SELECTED_TEST_FILE]);
+      const prefix = manager === 'npm' ? ['npm', 'run', 'test:unit', '--'] : [manager, 'run', 'test:unit'];
+      if (measured) {
+        expect(record.argv).toEqual([...prefix, SELECTED_TEST_FILE, '--allowOnly=false', '--reporter',
+          expect.stringContaining('verification-vitest-reporter')]);
+        expect(assessmentFor(fixture, record.id)?.category).toBe(variant === 'pnpm-exact' ? 'satisfied' : 'unknown');
+        expect(fixture.index.failureLedger.size).toBe(0);
+      } else expect(record.argv).toEqual([...prefix, SELECTED_TEST_FILE]);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.request.methodSourceRef).toBe(sourceRef);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.argv).toEqual(record.argv);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.runner).toBe('vitest');
       expect(snapshotFiles).toHaveLength(2);
       expect(snapshotFiles[0]).toContain('package.json');
       expect(snapshotFiles[1]).toContain('package.json');
-      expect(fixture.lastResolve?.['command']).toContain("'npm' 'run' 'test:unit' '--'");
+      expect(fixture.lastResolve?.['command']).toContain(prefix.map(arg => "'" + arg + "'").join(' '));
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }

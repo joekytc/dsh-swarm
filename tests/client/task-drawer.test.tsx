@@ -343,7 +343,7 @@ describe('TaskDrawer', () => {
     expect(screen.getByRole('button', { name: '解除阻塞' }).closest('div')).toBeTruthy();
   });
 
-  it('renders D formal revision approval as an owning-session Ask Me decision without an ordinary unblock', () => {
+  it('renders D formal revision approval as a D card Ask Me decision without an ordinary unblock', () => {
     const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
     renderDetail({
       task: { ...task, status: 'blocked', assignee: 'd', mode: 'execute' },
@@ -363,7 +363,7 @@ describe('TaskDrawer', () => {
     });
     const text = screen.getByRole('note', { name: '待你决定' }).textContent ?? '';
     expect(text).toContain('待批准方法修订');
-    expect(text).toContain('kanban_approve_tdd_revision(rev-ui-9)');
+    expect(text).toContain('在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗（rev-ui-9）');
     expect(text).toContain('Ask Me');
     expect(text).not.toContain('等待 D 通过受控修订路径');
     expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();

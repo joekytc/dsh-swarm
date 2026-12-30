@@ -2079,6 +2079,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
       expect(starts()).toBe(1);
       expect(await verifyOnly(second.id)).toMatchObject({ ok: true, completeEligible: true, remainingItemIds: [],
+        delivery: { taskId: d.id, commit_hash: handoff.metadata.commit_hash, greenRunRefsBoundOnCompletion: true },
         items: [{ itemId: second.id, status: 'satisfied' }] });
       expect(starts()).toBe(2);
       expect((await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id })).status).toBe('done');

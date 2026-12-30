@@ -1,3 +1,5 @@
+import { pendingRevision } from '../domain/block-recovery.js';
+import { queueCardRevision } from '../services/card-revision-approval.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { runtimeControlFor, type RoleResumeCommandResult } from '../services/runtime-control.js';
@@ -267,7 +269,7 @@ function buildRoleResumeDefinition(args: {
   return {
     definitionId: ROLE_RESUME_DEFINITION_ID,
     name: ROLE_RESUME_COMMAND_NAME,
-    description: '恢复当前任务卡：中断时继续执行，阻塞时按原门禁解除阻塞并继续。',
+    description: '恢复当前任务卡：中断时继续执行，待修订审批时重开 Ask Me，其他阻塞按原门禁恢复。',
     input: { hint: '[描述]' },
     handler: async (invocation) => {
       const commandId = typeof invocation?.commandId === 'string' ? invocation.commandId.trim() : '';
@@ -278,6 +280,16 @@ function buildRoleResumeDefinition(args: {
       if (!parsed.ok) return { kind: 'error', text: '/resume 的可选描述必须是文本。' };
       let result: RoleResumeCommandResult;
       try {
+        const state = args.kanban.snapshotSync();
+        const task = state.tasks.get(args.taskId);
+        const candidate = task && pendingRevision(state, task);
+        if (task && candidate && state.chains.get(task.chainId)?.status === 'executing') {
+          if (invocation.signal?.aborted || sessionId !== task.sessionId
+            || !queueCardRevision(args.kanban, task.id, candidate, invocation.agent ?? args.agent)) {
+            return { kind: 'error', text: '无法打开审批，请重新打开原 D 卡会话，再输入 /resume。' };
+          }
+          return { kind: 'success', text: '已请求在本卡打开 Ask Me。仅在你批准且系统核验成功后继续。' };
+        }
         result = await runtimeControlFor(args.kanban).resumeFromRoleCommand({
           sessionId,
           taskId: args.taskId,

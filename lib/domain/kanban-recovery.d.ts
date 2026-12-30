@@ -1,3 +1,4 @@
+import type { PendingPublicationRecord } from './execution-contract.js';
 import type { BoardState, Task } from './types.js';
 import type { FailureFact } from './failure-fact.js';
 /** Carry the exact event fact across the tool boundary without re-reading an unrelated rejection. */
@@ -16,7 +17,8 @@ export interface Recovery {
     retryWhen: string;
     doNot: string;
 }
-export declare function pendingPlanPublication(state: BoardState, taskId: string): import("./execution-contract.js").PendingPublicationRecord | undefined;
+export declare function writtenPublicationOf(state: BoardState, taskId: string, requestId: string): PendingPublicationRecord | null;
+export declare function recoverablePublication(state: BoardState, taskId: string): PendingPublicationRecord | undefined;
 /** A destination is an output, never an input binding on a first publication. */
 export declare function publicationAction(state: BoardState, task: Task): string;
 export declare function completionAction(code: string, fields: readonly string[]): string;

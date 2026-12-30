@@ -235,9 +235,13 @@ async function resolveProjectScriptMethod(
   if (!['npm', 'pnpm', 'yarn', 'bun'].includes(packageManager)) {
     return { ok: false, code: 'project-method-package-manager-unsupported' };
   }
-  const argv = packageManager === 'bun'
-    ? ['bun', 'run', scriptName, '--', ...selectedFromPackage]
-    : [packageManager, 'run', scriptName, '--', ...selectedFromPackage];
+  // npm consumes the separator. Other managers can forward it to the
+  // runner, turning an explicit Vitest file selection into a repository run.
+  if (selectedFromPackage.some(file => !file || file.startsWith('-')) || words.includes('--')) {
+    return { ok: false, code: 'project-method-selection-outside-package' };
+  }
+  const separator = packageManager === 'npm' ? ['--'] : [];
+  const argv = [packageManager, 'run', scriptName, ...separator, ...selectedFromPackage];
   return { ok: true, argv, runner, sourcePath: parsed.path, sourcePaths: [parsed.path], cwd: packageDir };
 }
 function validArtifact(value: unknown): value is ArtifactRef {
@@ -747,6 +751,9 @@ class ContractExecutionService implements ManagedContractExecution {
           executedArgv = [process.execPath, runnerEntry, ...executedArgv.slice(1),
             '--allowOnly=false', '--reporter', verificationReporterPath()];
         }
+        if (needsProjectFileReport(request, item, actualRunner, executedArgv)) {
+          executedArgv.push('--allowOnly=false', '--reporter', verificationReporterPath());
+        }
         if (!executedArgv.length || !executedArgv[0].trim()) {
           return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
         }
@@ -881,7 +888,7 @@ class ContractExecutionService implements ManagedContractExecution {
           };
           let assessment: RunAssessment;
           try {
-            assessment = await this.assessArchivedRun(run, 'running', item, resolved.runner ?? item.runner, scope);
+            assessment = await this.assessArchivedRun(run, 'running', item, resolved.runner ?? item.runner, scope, request);
           } catch (error) {
             await markInterrupted();
             return fail('technical-fault', 'run-assessment-unavailable', ['assessment'], `The run was not committed because its assessment could not be constructed: ${errorText(error)}`);
@@ -951,7 +958,7 @@ class ContractExecutionService implements ManagedContractExecution {
     try {
       const policy = index.policies.get(`${run.policyRef.id}:${run.policyRef.revision}`);
       assessment = await this.assessArchivedRun(run, pending.state, item, pending.request.runner ?? item.runner,
-        policy ? verifiedItemScope(item, policy.body) : undefined);
+        policy ? verifiedItemScope(item, policy.body) : undefined, pending.request.request);
     } catch (error) {
       return fail('technical-fault', 'run-assessment-unavailable', ['assessment'],
         `The run exists but its assessment could not be constructed: ${errorText(error)}`);
@@ -1230,7 +1237,7 @@ class ContractExecutionService implements ManagedContractExecution {
   }
 
   private async assessArchivedRun(
-    run: RunRecord, checkpoint: PendingRunRecord['state'], item: VerificationItem, runner: string | null, scope?: VerificationScope,
+    run: RunRecord, checkpoint: PendingRunRecord['state'], item: VerificationItem, runner: string | null, scope: VerificationScope | undefined, request: RunRequest,
   ): Promise<RunAssessment> {
     const unavailable = { text: '', truncated: true };
     if (checkpoint === 'running' && run.stdout.complete && run.stderr.complete && this.deps.artifacts.readOutput) {
@@ -1248,6 +1255,11 @@ class ContractExecutionService implements ManagedContractExecution {
         } : assessment;
       }
       if (scope && item.verificationType === 'test') return this.assessScope(run, checkpoint, scope, streams[0], streams[1], item);
+      if (needsProjectFileReport(request, item, runner, run.argv)) {
+        const files = request.selectedFiles;
+        const scope: VerificationScope = { kind: 'files', files, cwd: item.cwd, repoIndex: item.repoIndex ?? 0 };
+        return this.assessScope(run, checkpoint, scope, streams[0], streams[1], item, true);
+      }
       return this.assess(run, checkpoint, { text: streams[0], truncated: false },
         { text: streams[1], truncated: false }, runner, item.verificationType, item.argv);
     }
@@ -1256,14 +1268,20 @@ class ContractExecutionService implements ManagedContractExecution {
 
   private async assessScope(
     run: RunRecord, checkpoint: PendingRunRecord['state'], scope: VerificationScope,
-    stdout: string, stderr: string, item: VerificationItem,
+    stdout: string, stderr: string, item: VerificationItem, requireExactFiles = false,
   ): Promise<RunAssessment> {
     const base = this.assess(run, checkpoint, { text: '', truncated: true }, { text: '', truncated: true },
       item.runner, item.verificationType, item.argv);
     if (base.category !== 'unknown' || run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete') return base;
     const modulePath = scope.kind === 'go-packages' ? await this.archivedGoModule(run, scope.cwd) : undefined;
-    const verdict = !stderr.trim() || run.process.exitCode === 0
-      ? scopeReport(scope, run, stdout, modulePath) : { status: 'unknown' as const, count: 0 };
+    // pnpm emits its command and lifecycle exit notice on stderr even for a
+    // pure assertion failure. Never ignore additional diagnostics.
+    const diagnostics = requireExactFiles && run.argv[0] === 'pnpm'
+      ? stderr.split(/\r?\n/).filter(line => !/^\$ vitest run [^\r\n]+$/.test(line)
+        && line !== '[ELIFECYCLE] Command failed with exit code 1.').join('\n')
+      : stderr;
+    const verdict = !diagnostics.trim() || run.process.exitCode === 0
+      ? scopeReport(scope, run, stdout, modulePath, requireExactFiles) : { status: 'unknown' as const, count: 0 };
     if (verdict.status === 'unknown') return { ...base,
       explanation: 'The report does not establish complete results for the approved scope. Check the runner and its reported files or packages. Obtain a complete report for the same scope or request an approved method revision.' };
     const category = verdict.status === 'pass'
@@ -1433,6 +1451,15 @@ class ContractExecutionService implements ManagedContractExecution {
     };
   }
 
+}
+
+// Older V2 plans have no approved structured scope. The selected test files
+// still constrain a project-script override. Never infer a narrower success
+// from a broad run or debit unrelated failures when recovering its report.
+function needsProjectFileReport(request: RunRequest, item: VerificationItem, runner: string | null, argv: readonly string[]) {
+  return item.verificationType === 'test' && runner === 'vitest' && argv[0] === 'pnpm'
+    && !!request.methodSourceRef && parseProjectMethodSourceRef(request.methodSourceRef)?.kind === 'script'
+    && request.selectedFiles.length > 0;
 }
 
 function verificationReporterPath(): string {

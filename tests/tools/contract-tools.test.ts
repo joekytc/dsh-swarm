@@ -572,7 +572,7 @@ describe('contract tools', () => {
         reason: 'The implementation must satisfy the newly confirmed target.',
       }, f.agent) as Record<string, unknown>;
       expect(approvedScopeChange).toMatchObject({
-        status: 'blocked-awaiting-approval', ownerNoticeQueued: true,
+        status: 'blocked-awaiting-approval', ownerNoticeQueued: false, cardApprovalQueued: true,
       });
       expect(onRevisionRequested).toHaveBeenCalledWith(expect.objectContaining({
         chainId: f.chain.id, taskId: f.task.id,

@@ -29,3 +29,5 @@ export declare function classifyGitInvocation(argv: string[], opts?: {
     allowWorktreeAdd?: boolean;
     reviewOnly?: boolean;
 }): GitVerdict;
+/** Protect repository checks without interpreting paths, messages or quoted examples as options. */
+export declare function skipsGitHooks(argv: string[], disabled: boolean): boolean;

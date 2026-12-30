@@ -8,7 +8,7 @@ import { formatIssues, isVoidReview, type ChainOrchestration } from './phase-mod
 const METHOD_REVISION_REWORK_NOTE = [
   'DT 判定当前已批准方法无法验证本次交付。方法由 D 负责：在现有授权内改用项目已有的验证方法并留证；',
   '确需改动已批准的目标、范围、依赖、权限、环境或验证类型时，用 kanban_request_tdd_revision 提交完整修订候选，',
-  '由拥有者会话在 Ask Me 批准后再执行。不得用手工自述代替系统执行记录，也不得把本次修订写成需求 blocked。',
+  '由用户在原 D 卡会话的 Ask Me 批准后再执行。不得用手工自述代替系统执行记录，也不得把本次修订写成需求 blocked。',
 ].join('');
 
 /** 评审卡 completed 处理（交付质量链）：读 handoff 的 review_evidence verdict 分流。
@@ -127,7 +127,7 @@ export async function handleReviewCompletion(
       : 'D 已按上一轮 issues 返工。按 persona 对返工产物实证校验+评审，输出 verdict+issues 入交接 metadata.review_evidence。',
     ...(methodRevision ? [
       '## 方法修订要求（DT 判定当前批准方法无法验证本次交付）',
-      '方法由 D 负责：在现有授权内改用项目已有的验证方法并留证；确需改动已批准的目标、范围、依赖、权限、环境或验证类型时，用 kanban_request_tdd_revision 提交完整修订候选，由拥有者会话在 Ask Me 批准后再执行。不得用手工自述代替系统执行记录。',
+      '方法由 D 负责：在现有授权内改用项目已有的验证方法并留证；确需改动已批准的目标、范围、依赖、权限、环境或验证类型时，用 kanban_request_tdd_revision 提交完整修订候选，由用户在原 D 卡会话的 Ask Me 批准后再执行。不得用手工自述代替系统执行记录。',
     ] : []),
     '## 上一轮评审未通过 issues（必须先逐条对账，再提新问题）',
     formatIssues(evidence.issues) || '  -（无）',

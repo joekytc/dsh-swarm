@@ -21,7 +21,7 @@ import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 import { readBlockedCompletionInput } from './blocked-completion-input.js';
 import { methodRevisionBlockingIssues } from '../domain/review-result-validation.js';
-import { pendingRevision, recoveryAdapter, revisionRequestBlockEvent } from '../domain/block-recovery.js';
+import { pendingRevision, revisionApprovalGuidance, recoveryAdapter, revisionRequestBlockEvent } from '../domain/block-recovery.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
 import type { Actor } from '../domain/permissions.js';
 import type { KanbanEvent } from '../domain/types.js';
@@ -928,10 +928,7 @@ export class RuntimeControlService {
     const candidate = pendingRevision(state, task);
     if (candidate) return {
       ok: false, code: 'condition-unverified',
-      detail: `Revision ${candidate} awaits Ask Me approval in the owning top-level session`
-        + (chain.ownerSessionId ? ` (${chain.ownerSessionId})` : '')
-        + `. Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(${candidate}) `
-        + 'in that session to approve or decline the amendment, or leave the D card blocked.',
+      detail: revisionApprovalGuidance(candidate),
     };
     const recoveryKind = recoveryAdapter(state, task, blockEvent);
     if (recoveryKind === 'runtime-stale-reclaimed') {

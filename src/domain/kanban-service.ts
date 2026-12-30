@@ -62,7 +62,7 @@ import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
-import { classifyBlockDiagnosis, pendingRevision, recoveryAdapter } from './block-recovery.js';
+import { classifyBlockDiagnosis, pendingRevision, revisionApprovalGuidance, recoveryAdapter } from './block-recovery.js';
 import {
   matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
 } from './runtime-author-release-condition.js';
@@ -425,7 +425,7 @@ export interface CompletionPreflightIssue {
 
 const reviewCitationPath = 'metadata.review_evidence.issues[].refs';
 const reviewCitationFailure = /^checklist-review-refs-(?:invalid|out-of-scope):/;
-const reviewRefGuide = 'Use checklist or planned requirement IDs in issues[].refs. Put current evidence IDs in evidenceRefs. See kanban_completion_descriptor.systemFacts.reviewReferenceIndex.';
+const reviewRefGuide = 'Use checklist or planned requirement IDs in issues[].refs. Put current evidence IDs in evidenceRefs. Only approvedGapIds belong in gaps. Report unverified facts separately. See kanban_completion_descriptor.systemFacts.reviewReferenceIndex.';
 
 function pendingReviewIssue(role: Role, review: unknown): CompletionPreflightIssue | null {
   if (!isPlainRecord(review) || (role !== 'dt' && role !== 'pt')) return null;
@@ -2517,15 +2517,17 @@ export class KanbanService {
       && event.assessment.producer === 'system-adapter';
     const stored = storedContractEvent(event, systemAssessment ? null : taskId);
     if ((event.type === 'contract/publication-checkpoint' || event.type === 'contract/publication-recorded')
-      && event.publication.phase === 'w2'
-      && (event.type === 'contract/publication-recorded' || event.publication.step === 'requested' || event.publication.step === 'verified')) {
+      && (event.type === 'contract/publication-recorded' || event.publication.step === 'verified'
+        || (event.publication.phase === 'w2' && event.publication.step === 'requested'))) {
       await this.emitBatchAfterPreflight(null, state => {
         const task = state.tasks.get(event.publication.taskId);
         const contract = state.contracts ? resolveContract(state.contracts, event.chainId) : null;
         if (!task || task.chainId !== event.chainId || task.id !== taskId || task.status !== 'running'
           || !contract?.ok || !contract.value.plan
-          || canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])) {
-          throw new Error('W2 publication requires the current active plan and running task');
+          || (event.publication.phase === 'w2'
+            ? canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])
+            : wPublicationPhase(state, task) !== 'w3')) {
+          throw new Error(event.publication.phase.toUpperCase() + ' publication requires the current active plan and running task');
         }
         const existing = event.type === 'contract/publication-recorded'
           ? state.contracts?.publications.get(taskId)
@@ -3282,7 +3284,7 @@ export class KanbanService {
         return null;
       }
       const pending = pendingRevision(state, currentTask);
-      if (pending) throw new Error(`A pending revision (${pending}) already exists. Resolve it through Ask Me in the owning session before requesting another.`);
+      if (pending) throw new Error(`A pending revision (${pending}) already exists. Resolve it through Ask Me in the current D card session before requesting another.`);
       return [
         storedContractEvent({
           type: 'contract/revision-requested',
@@ -3305,12 +3307,12 @@ export class KanbanService {
         }, t.id),
         this.blockedEvent(currentTask, input.reason, actor, {
           ...signedFailureFact('permission-denied', 'revision-approval-required', input.reason,
-            `Review candidate ${input.candidate.id} in the owning session using Ask Me before resuming D.`),
-          supplyAt: 'owning session / Ask Me',
+            `Review candidate ${input.candidate.id} in the D card session using Ask Me. Use /resume there only to reopen the dialog.`),
+          supplyAt: 'D card session / Ask Me',
         }),
         {
           chainId: t.chainId, taskId: t.id, kind: 'task/commented',
-          payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for the owning top-level session to open Ask Me. No approval has been recorded.` },
+          payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for Ask Me in this D card. Use /resume here to reopen the dialog. Only explicit user approval can resume D.` },
           author: 'system', at: Date.now(),
         },
       ];
@@ -7225,10 +7227,7 @@ export class KanbanService {
       if (pendingRevisionId) {
         failure = {
           ok: false, code: 'condition-unverified',
-          detail: `Revision ${pendingRevisionId} awaits Ask Me approval in the owning top-level session`
-            + (chain.ownerSessionId ? ` (${chain.ownerSessionId})` : '')
-            + `. Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(${pendingRevisionId}) `
-            + 'in that session to approve or decline the amendment, or leave the D card blocked.',
+          detail: revisionApprovalGuidance(pendingRevisionId),
         };
         return null;
       }

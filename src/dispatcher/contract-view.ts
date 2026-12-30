@@ -9,6 +9,8 @@ import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   currentReviewDeliveryCommit,
   latestGreenEvidence,
+  redExecutionHistory,
+  redExecutionSummary,
   reviewDeliveryTarget,
   reviewOutputRestricted,
   selectCurrentReviewEvidence,
@@ -863,6 +865,17 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         `最终总结提醒，验收范围外的断言失败：${notice}`, [`run:${assessment.runId}`], 'system'));
     }
   }
+  const sourceDelivery = dtTarget ?? (acceptedTarget?.kind === 'delivery' ? acceptedTarget : null);
+  if (sourceDelivery) {
+    const red = redExecutionHistory(contracts, task.chainId, sourceDelivery.taskId,
+      sourceDelivery.policyRef, sourceDelivery.planRef);
+    if (red.length) {
+      const history = entry('red-history:' + sourceDelivery.taskId,
+        redExecutionSummary(red) + '全仓无新增失败须有逐例基线对照。',
+        red.map(row => 'run:' + row.runId), 'system');
+      (dtTarget ? dtExecutionEntries : acceptedReviews).push(history);
+    }
+  }
   const tddOrderAssessment = (() => {
     if (role !== 'dt' || !reviewTarget || !('target' in reviewTarget)
       || reviewTarget.target.kind !== 'delivery') return null;
@@ -886,7 +899,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       || !sameRef(payload['planRef'], reviewTarget.target.planRef)) return null;
     return entry(
       `tdd-order-unproven:${sourceTaskId}:${commitHash}`,
-      `TDD顺序未证实：条目 ${JSON.stringify(unprovenItemIds)} 没有可信的预期 RED 运行记录；核查实际测试历史，不得把缺日志当成 RED 通过或事后补造证据。`,
+      `TDD顺序未证实：条目 ${JSON.stringify(unprovenItemIds)} 缺少早于首次实现改动的证明。核对执行历史，勿将顺序未知写成未留存，禁止补造证据。`,
       [`event:${assessment.seq}`, `task:${sourceTaskId}`, `plan:${reviewTarget.target.planRef.id}`],
       'system',
     );

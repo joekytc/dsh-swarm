@@ -11,7 +11,7 @@
  */
 
 import { CODE_FILE_RE } from './write-markers.js';
-import { classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
+import { skipsGitHooks, classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
 import { evaluateInlineScript, type ShellGuardPolicy, type ShellGuardVerdict } from './command-effect.js';
 
 const ALLOW: ShellGuardVerdict = { ok: true };
@@ -544,4 +544,17 @@ function extractScriptBlocks(statement: string): string[] {
     }
   }
   return blocks;
+}
+
+export function powerShellSkipsGitHooks(command: string): boolean {
+  let disabled = false;
+  for (const statement of splitStatements(extractHereStrings(command).text)) {
+    const setting = /^\s*\$env:HUSKY\s*=\s*['"]?([01])['"]?\s*$/i.exec(statement);
+    if (setting) disabled = setting[1] === '0';
+    const words = tokenize(statement);
+    if (words[0]?.value === '&') words.shift();
+    else if (words[0]?.quotedStart) continue;
+    if (GIT.has(baseName(words[0]?.value ?? '')) && skipsGitHooks(words.map(w => w.value), disabled)) return true;
+  }
+  return false;
 }

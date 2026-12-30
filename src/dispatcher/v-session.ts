@@ -1,3 +1,4 @@
+import { pendingRevision } from '../domain/block-recovery.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import { SessionId, type UserMessage } from '@deepseek-ai/dsh-session';
@@ -59,10 +60,12 @@ type BlockedReviewDispatch = {
 const blockedReviewByAgent = new WeakMap<object, BlockedReviewDispatch>();
 
 export function blockReviewState(state: BoardState, taskId: string) {
+  const task = state.tasks.get(taskId);
+  const awaitingApproval = !!task && !!pendingRevision(state, task);
   const blockSeq = state.events.findLast(event => event.taskId === taskId && event.kind === 'task/blocked')?.seq ?? -1;
   const reviewed = state.events.some(event => event.taskId === taskId && event.kind === 'task/commented'
     && event.seq > blockSeq && String(event.payload['body'] ?? '').startsWith(BLOCK_REVIEW_PREFIX));
-  return { blockSeq, reviewed };
+  return { blockSeq, reviewed, awaitingApproval };
 }
 
 export async function runVBlockedReview(
@@ -331,7 +334,8 @@ export async function getVAgent(
         return { kind: 'deny', reason: 'V blocked review only allows [blocked-review] comments on the listed blocked tasks.' };
       }
       const state = await deps.kanban.snapshot();
-      const { blockSeq, reviewed } = blockReviewState(state, args.taskId);
+      const { blockSeq, reviewed, awaitingApproval } = blockReviewState(state, args.taskId);
+      if (awaitingApproval) return { kind: 'deny', reason: 'The pending D revision is handled by Ask Me in its own card.' };
       if (state.tasks.get(args.taskId)?.status !== 'blocked' || blockSeq !== review.blockEpochs.get(args.taskId)) {
         return { kind: 'deny', reason: 'This task block has changed. Wait for the next blocked review.' };
       }

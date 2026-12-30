@@ -6,8 +6,8 @@ const unknown: Verdict = { status: 'unknown', count: 0 };
 const terminal = new Set(['passed', 'failed', 'skipped']);
 const safeName = /^[\w./@+-]+$/;
 
-export function scopeReport(scope: VerificationScope, run: RunRecord, output: string, modulePath?: string): Verdict {
-  if (scope.kind === 'files') return vitestReport(scope.files, run, output);
+export function scopeReport(scope: VerificationScope, run: RunRecord, output: string, modulePath?: string, requireExactFiles = false): Verdict {
+  if (scope.kind === 'files') return vitestReport(scope.files, run, output, requireExactFiles);
   if (scope.kind === 'repository' && run.argv.at(-1)?.match(/[/\\]verification-vitest-reporter\.(?:js|ts)$/)) {
     return vitestReport(null, run, output);
   }
@@ -21,7 +21,7 @@ export function scopeReport(scope: VerificationScope, run: RunRecord, output: st
   return unknown;
 }
 
-function vitestReport(files: readonly string[] | null, run: RunRecord, output: string): Verdict {
+function vitestReport(files: readonly string[] | null, run: RunRecord, output: string, requireExactFiles = false): Verdict {
   const lines = output.split(/\r?\n/).filter(line => line.startsWith('DSH_VITEST_REPORT '));
   if (lines.length !== 1) return unknown;
   let report: { reason: string; unhandled: number; modules: Array<{
@@ -41,12 +41,13 @@ function vitestReport(files: readonly string[] | null, run: RunRecord, output: s
     if (!module || typeof module.file !== 'string' || !isAbsolute(module.file) || !terminal.has(module.state)
       || module.errors !== 0 || !Array.isArray(module.cases) || !module.cases.every(value => terminal.has(value))) return unknown;
     const file = relative(run.before.worktreeDir, module.file).split(sep).join('/');
-    if (!safeName.test(file) || file === '..' || file.startsWith('../') || observed.has(file)) return unknown;
+    if ((!safeName.test(file) && !(requireExactFiles && selected?.has(file))) || file === '..' || file.startsWith('../') || observed.has(file)) return unknown;
     observed.add(file);
     const hasFailures = module.cases.includes('failed');
     if ((module.state === 'failed') !== hasFailures) return unknown;
     if (hasFailures) failedModules++;
     if (selected && !selected.has(file)) {
+      if (requireExactFiles) return unknown;
       if (hasFailures) outside.push(file);
       continue;
     }

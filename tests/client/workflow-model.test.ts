@@ -519,7 +519,7 @@ describe('workflow model', () => {
     expect(taskWaitingOf(blocked, chain, events, null).risk).toContain('plan-revision-required');
   });
 
-  it('routes a formal D revision to the owning session Ask Me with the exact candidate', () => {
+  it('routes a formal D revision to the D card Ask Me with the exact candidate', () => {
     const state = workflowFixture();
     const d = { ...state.tasks.get('t_d')!, status: 'blocked' as const };
     const events = [
@@ -542,7 +542,7 @@ describe('workflow model', () => {
     const decision = taskDecisionOf(d, events, attention, null);
     expect(decision).toMatchObject({ category: 'd-revision-approval', title: '待批准方法修订' });
     expect(decision!.fact).toContain('rev-formal-42');
-    expect(decision!.options).toEqual(['在拥有者主会话调用 kanban_approve_tdd_revision(rev-formal-42) 并通过 Ask Me 批准或拒绝']);
+    expect(decision!.options).toEqual(['在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗（rev-formal-42）']);
     expect(decision!.options.join(' ')).not.toContain('等待 D 通过受控修订路径');
   });
 
@@ -562,7 +562,7 @@ describe('workflow model', () => {
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
       .flatMap(chain => chain.tasks).find(item => item.task.id === d.id)!;
     expect(view.decision).toMatchObject({ category: 'd-revision-approval' });
-    expect(view.decision!.options).toEqual(['在拥有者主会话调用 kanban_approve_tdd_revision(rev-events-only) 并通过 Ask Me 批准或拒绝']);
+    expect(view.decision!.options).toEqual(['在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗（rev-events-only）']);
   });
 
   it('keeps environment interruptions with a legal continue action out of business decisions', () => {

@@ -732,8 +732,10 @@ export class VOrchestrator {
     const blockEpochs = new Map<string, number>();
     for (const task of state.tasks.values()) {
       if (task.chainId !== chainId || task.status !== 'blocked') continue;
-      const { blockSeq, reviewed } = blockReviewState(state, task.id);
-      if (reviewed) continue;
+      const { blockSeq, reviewed, awaitingApproval } = blockReviewState(state, task.id);
+      // The card already has an authoritative decision prompt. A generic
+      // blocked-review turn can suggest an invalid ordinary unblock.
+      if (reviewed || awaitingApproval) continue;
       blockedReview.push(task);
       blockEpochs.set(task.id, blockSeq);
     }

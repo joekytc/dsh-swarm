@@ -113,6 +113,7 @@ export function buildOcrReviewTool(deps: {
   probeFn?: typeof probeOcr;
   managedReadyFn?: typeof managedProviderReady;
   cwd?: () => string;
+  deliveryRange?: (repo: string) => { from: string; to: string } | undefined;
   getCaller?: GetToolCaller;
   clock?: OcrToolClock;
   locks?: Map<string, OcrLockEntry>;
@@ -138,7 +139,7 @@ export function buildOcrReviewTool(deps: {
       + "'rule' — batch-fetch review rule groups for the file paths returned by preview; "
       + "'managed' — full hosted review where ocr uses its own configured LLM and returns normalized findings JSON "
       + '(requires prior wiring: ocr config provider=dsh-managed). '
-      + "Start with 'preview' to scope the review. Check excluded paths independently against the approved diff and evidence. Prefer 'managed' for large change sets when the managed provider is configured.",
+      + "Start with 'preview' to scope the review. Omit refs for the bound delivery range. Check excluded paths independently against the approved diff and evidence. Prefer 'managed' for large change sets when the managed provider is configured.",
     parameters: {
       sub: { type: 'string', required: true, description: "'preview' | 'rule' | 'managed'" },
       repo: { type: 'string', description: '目标仓库或其交付 worktree 的绝对路径；缺省用当前 DT 的主交付 worktree，其次用会话工作目录。评审附加仓或临时 clone 时必须显式传' },
@@ -158,6 +159,10 @@ export function buildOcrReviewTool(deps: {
       const mode = await deps.ocrMode?.(caller.boundTaskId);
       // 显式目标仓库优先；DT 主交付锚点优先于链工作区 session cwd。
       const repo = args.repo?.trim() || deps.cwd?.()?.trim() || sessionCwdOf(exec?.agent) || '';
+      if (caller.actor === 'dt' && args.sub === 'preview' && !args.commit && !args.from && !args.to) {
+        const range = deps.deliveryRange?.(repo);
+        if (range) args = { ...args, ...range };
+      }
       const probe = await probeFn(repo ? { cwd: repo } : {});
       if (!probe.installed) return degradedResult('ocr-not-installed', INSTALL_GUIDANCE + '；' + INDEPENDENT_REVIEW, ['diff']);
       if (args.sub === 'managed' && mode === 'degraded') return degradedResult('capability-degraded', DEGRADED_TEXT);

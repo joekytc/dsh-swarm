@@ -17,7 +17,7 @@ export type TddPlanConfirmationResult =
   | { ok: false; reason: 'service-unavailable' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' };
 /** Optional capability seam mirrors dsh-user-questions' agent-scoped request and cancellation contract. */
 export type UserQuestionsLike = {
-  ask(req: { agent?: unknown; signal?: AbortSignal; questions: Array<{ id: string; header: string; question: string; detail?: string; options?: Array<{ label: string; description?: string }> }> }):
+  ask(req: { agent?: unknown; signal?: AbortSignal; questions: Array<{ id: string; header: string; question: string; detail?: string; intent?: { kind: 'approval'; approve: string; reject: string }; options?: Array<{ label: string; description?: string }> }> }):
     Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }>;
 };
 
@@ -641,7 +641,7 @@ export function formatPlanningPolicyApprovalCard(
 }
 
 /** Races stores that have no signal parameter; an abandoned write can leave only an inert receipt artifact. */
-function awaitUntilAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+export function awaitUntilAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Operation cancelled'));
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => signal.removeEventListener('abort', onAbort);

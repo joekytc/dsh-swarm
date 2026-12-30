@@ -292,13 +292,13 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
 }
 
 describe('trusted v2 publication coordinator', () => {
-  it('recovers W2 through completion alone after uncertain readback without trusting a changed page', async () => {
-    const fixture = await w2Fixture();
+  it.each(['w2', 'w3'] as const)('recovers %s through completion alone after uncertain readback without trusting a changed page', async phase => {
+    const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const tools = await localPublicationTools(fixture);
     const write = vi.spyOn(tools.wiki, 'write');
     const read = tools.wiki.read.bind(tools.wiki);
     const spy = vi.spyOn(tools.wiki, 'read').mockRejectedValueOnce(new Error('offline'));
-    await expect(tools.combined('# W2 notes')).rejects.toThrow(/readback.*kanban_complete.*省略 content/);
+    await expect(tools.combined('# Publication notes')).rejects.toThrow(/readback.*kanban_complete.*省略 content/);
     const state = () => fixture.service.snapshotSync();
     const before = state().events.length;
     await expect(tools.preview()).resolves.toMatchObject({
@@ -307,18 +307,27 @@ describe('trusted v2 publication coordinator', () => {
     expect(state().events).toHaveLength(before);
     spy.mockImplementationOnce(async path => ({ ...await read(path), rawMd: 'changed' }));
     await expect(tools.complete({})).rejects.toThrow(/readback/);
-    expect(state().contracts!.publications.size).toBe(0);
+    expect(state().contracts!.publications.has(fixture.task.id)).toBe(false);
+    if ('git' in fixture) {
+      const original = fixture.git.headSha;
+      fixture.git.headSha = 'f'.repeat(40);
+      await expect(tools.complete({})).rejects.toThrow();
+      expect(state().contracts!.publications.has(fixture.task.id)).toBe(false);
+      fixture.git.headSha = original;
+    }
     await tools.complete({});
     expect(state().tasks.get(fixture.task.id)?.status).toBe('done');
-    expect(state().events.filter(event => event.kind === 'contract/publication-recorded')).toHaveLength(1);
+    expect(state().events.filter(event => event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(1);
+    expect(state().contracts!.publications.get(fixture.task.id)?.phase).toBe(phase);
     expect(write).toHaveBeenCalledTimes(1);
   });
 
-  it('records one W2 receipt when independent services reconcile the same pending page', async () => {
-    const fixture = await w2Fixture();
+  it.each(['w2', 'w3'] as const)('records one %s receipt when independent services reconcile the same pending page', async phase => {
+    const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const sink = memoryWriter();
     const coordinator = (kanban: KanbanService) => new ContractPublicationService({
       kanban, artifacts: fixture.artifacts, mode: 'remote',
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
     });
     const first = coordinator(fixture.service);
     await expect(first.publishForTask(fixture.task.id, '# W2 notes\n', {
