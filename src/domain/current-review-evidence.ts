@@ -5,6 +5,10 @@ import type { ContractIndex } from './execution-contract.js';
 
 export type ReviewDeliveryTarget = Readonly<{ commit: string; worktree: string; branch: string }>;
 
+export function reviewOutputRestricted(item: { verificationType?: 'test' | 'command' } | undefined): boolean {
+  return item?.verificationType === 'test';
+}
+
 function reviewDeliveryRecord(
   metadata: Record<string, unknown> | undefined,
   repoIndex: number,
@@ -70,6 +74,27 @@ function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id
     && left.revision === right.revision
     && left.digest === right.digest;
+}
+
+/** Proven executions only. Never grant current GREEN credit or infer edit order from RED. */
+export function redExecutionHistory(index: ContractIndex, chainId: string, taskId: string, policy: Ref, plan: Ref) {
+  const facts = [];
+  for (const assessment of index.assessments.values()) {
+    if (assessment.category !== 'expected-red' || assessment.producer !== 'system-adapter') continue;
+    const run = index.runs.get(assessment.runId);
+    if (!run || run.origin !== 'red-capture' || run.chainId !== chainId || run.taskId !== taskId
+      || run.sessionId !== assessment.authorSessionId) continue;
+    facts.push({ runId: run.id, itemId: run.itemId, plan: run.planRef, policy: run.policyRef,
+      sameContract: sameRef(run.planRef, plan) && sameRef(run.policyRef, policy) });
+  }
+  return facts;
+}
+
+export function redExecutionSummary(rows: ReturnType<typeof redExecutionHistory>): string {
+  if (!rows.length) return '';
+  const lines = rows.map(row => row.itemId + '@plan' + row.plan.revision + ' ' + row.runId
+    + (row.sameContract ? '（同版本）' : '（历史版本，仅追溯）'));
+  return '已留存 expected-red：' + lines.join('、') + '。仅证明执行，不能证明早于实现或抵扣当前验证。';
 }
 
 export function latestGreenEvidence(

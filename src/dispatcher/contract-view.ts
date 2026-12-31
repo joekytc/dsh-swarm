@@ -1,6 +1,6 @@
 import { publicationAction } from '../domain/kanban-recovery.js';
 import { pendingGreenRecords } from '../domain/contract-budget.js';
-import { approvedRepoBindings, greenSelectionIssue, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, greenSelectionIssue, resolveContract, scopeNotice } from '../domain/contract-policy.js';
 import { canonicalizeAuthorizationPath } from './target-repo.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
@@ -9,7 +9,10 @@ import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   currentReviewDeliveryCommit,
   latestGreenEvidence,
+  redExecutionHistory,
+  redExecutionSummary,
   reviewDeliveryTarget,
+  reviewOutputRestricted,
   selectCurrentReviewEvidence,
 } from '../domain/current-review-evidence.js';
 import type {
@@ -234,6 +237,7 @@ function developerExecutionEntries(contracts: ContractIndex, task: Task, policyR
     record.chainId === task.chainId && record.taskId === task.id
     && canonicalDigest(record.policyRef) === policyDigest && canonicalDigest(record.planRef) === planDigest);
   const pendingItems = new Set<string>();
+  let verificationHint = 'kanban_verify 验证，完成自动绑定 greenRunRef。';
   const entries = unresolved.map(pending => {
     const { requestId, itemId } = pending.request.request;
     pendingItems.add(itemId);
@@ -252,7 +256,8 @@ function developerExecutionEntries(contracts: ContractIndex, task: Task, policyR
     const evidence = latest.get(item.id);
     const label = `GREEN item=${item.id}`;
     if (!evidence) {
-      entries.push(entry(`green:${item.id}`, `${label} status=missing；按采纳计划取得系统验证记录。`, [`plan:${planRef.id}`], 'system'));
+      entries.push(entry(`green:${item.id}`, `${label} status=missing ${verificationHint}`.trim(), [`plan:${planRef.id}`], 'system'));
+      verificationHint = '';
       continue;
     }
     const { run, assessment, stale } = evidence;
@@ -288,7 +293,8 @@ function policyTargetSummary(policy: PolicyBody): string {
   const verification = policy.verificationRequirements.length === 0
     ? 'none declared'
     : policy.verificationRequirements
-      .map(requirement => `- targetId=${requirement.targetId}; layer=${requirement.layer}`)
+      .map(requirement => `- targetId=${requirement.targetId}; layer=${requirement.layer}`
+        + (requirement.scope ? `; scope=${JSON.stringify(requirement.scope)}` : ''))
       .join('\n');
   return `approved targets:\n${targets}\nverification requirements:\n${verification}`;
 }
@@ -463,6 +469,7 @@ function deliveryContext(
   const base: RoleDeliveryContext = {
     phase: role,
     items: resolved.value.plan?.body.items ?? [],
+    ...(role === 'p' ? { runnerConstraints: resolved.value.policy.body.runnerConstraints } : {}),
     featurePushRequired: resolved.value.policy.body.featurePushRequired,
     ...(fallbackRequired ? { fallbackEvidenceRequired: true as const } : {}),
     ...multiRepoContextFields(resolved.value.policy.body, state, task),
@@ -816,7 +823,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       // Project methods retain exact argument boundaries for independent audit.
       const command = methodSourceRef ? 'argv=' + JSON.stringify(run.argv)
         : run.argv.map(arg => /^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
-      const logs = item?.verificationType === 'test'
+      const logs = reviewOutputRestricted(item)
         ? 'test 日志受限，仅核验记录，勿读文件'
         : '仅用 kanban_get_execution_contract(runId,stream=上列之一)';
       const review = assessment?.category === 'command-completed'
@@ -849,6 +856,26 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     : null;
   if (acceptedDelivery && 'ok' in acceptedDelivery) return acceptedDelivery;
   const acceptedReviews = acceptedDelivery ? [artifactReviewEntry(acceptedDelivery.review)] : [];
+  const acceptedTarget = acceptedDelivery?.review.target;
+  if (acceptedTarget?.kind === 'delivery') {
+    const evidence = selectCurrentReviewEvidence(state, task.chainId, acceptedTarget.taskId, acceptedTarget.policyRef, acceptedTarget.planRef);
+    for (const assessment of evidence?.assessments ?? []) {
+      const notice = scopeNotice(assessment);
+      if (notice) acceptedReviews.push(entry(`assessment:${assessment.id}`,
+        `最终总结提醒，验收范围外的断言失败：${notice}`, [`run:${assessment.runId}`], 'system'));
+    }
+  }
+  const sourceDelivery = dtTarget ?? (acceptedTarget?.kind === 'delivery' ? acceptedTarget : null);
+  if (sourceDelivery) {
+    const red = redExecutionHistory(contracts, task.chainId, sourceDelivery.taskId,
+      sourceDelivery.policyRef, sourceDelivery.planRef);
+    if (red.length) {
+      const history = entry('red-history:' + sourceDelivery.taskId,
+        redExecutionSummary(red) + '全仓无新增失败须有逐例基线对照。',
+        red.map(row => 'run:' + row.runId), 'system');
+      (dtTarget ? dtExecutionEntries : acceptedReviews).push(history);
+    }
+  }
   const tddOrderAssessment = (() => {
     if (role !== 'dt' || !reviewTarget || !('target' in reviewTarget)
       || reviewTarget.target.kind !== 'delivery') return null;
@@ -872,7 +899,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       || !sameRef(payload['planRef'], reviewTarget.target.planRef)) return null;
     return entry(
       `tdd-order-unproven:${sourceTaskId}:${commitHash}`,
-      `TDD顺序未证实：条目 ${JSON.stringify(unprovenItemIds)} 没有可信的预期 RED 运行记录；核查实际测试历史，不得把缺日志当成 RED 通过或事后补造证据。`,
+      `TDD顺序未证实：条目 ${JSON.stringify(unprovenItemIds)} 缺少早于首次实现改动的证明。核对执行历史，勿将顺序未知写成未留存，禁止补造证据。`,
       [`event:${assessment.seq}`, `task:${sourceTaskId}`, `plan:${reviewTarget.target.planRef.id}`],
       'system',
     );
@@ -1053,7 +1080,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         `policy:${resolved.value.policy.ref.id}`,
         role === 'pt'
           ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`
-          : role === 'd' || role === 'dt'
+          : role === 'p' || role === 'd' || role === 'dt'
             ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}\n${policyTargetSummary(resolved.value.policy.body)}`
             : `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`,
         resolved.value.policy.sourceRefs,

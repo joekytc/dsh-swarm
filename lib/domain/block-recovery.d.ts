@@ -21,6 +21,7 @@ export interface PendingRevisionFact {
     taskId: string;
 }
 export declare function pendingRevisions(state: Pick<BoardState, 'events'>): PendingRevisionFact[];
+export declare function revisionApprovalGuidance(candidateId: string): string;
 export declare function pendingRevision(state: BoardState, task: Task): string | null;
 export declare function pendingRevisionFacts(state: Pick<BoardState, 'events'>, chainId?: string, taskId?: string): PendingRevisionFact[];
 /** Locate the exact task/blocked event atomically emitted with one revision request. */

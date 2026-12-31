@@ -8,7 +8,7 @@
  */
 
 import { CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from './write-markers.js';
-import { classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
+import { skipsGitHooks, classifyGitInvocation, parseGitInvocation, worktreeAddPaths } from './git-spec.js';
 import { expandWord, parseShellProgram, type ShellWord } from './shell-ir.js';
 
 export type ShellWriteScope = 'strict' | 'repo-code';
@@ -165,8 +165,7 @@ function checkRedirects(step: { redirects: { fd: number | null; op: string; targ
   return null;
 }
 
-function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]): ShellGuardVerdict | null {
-  const words = rawWords.map((w) => w.value);
+function commandStart(words: string[], onDirectory?: (dir: string | undefined) => void): number {
   let i = 0;
   const base = (v: string) => baseName(v);
   // unwrap common command wrappers
@@ -181,7 +180,7 @@ function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]
         const arg = words[i]!;
         if (arg === '-C' || arg === '--chdir' || arg.startsWith('--chdir=')) {
           const dir = arg.startsWith('--chdir=') ? arg.slice(8) : words[++i];
-          ctx = { ...ctx, cwd: dir && !/[$~]/.test(dir) ? resolvePath(ctx.cwd, dir) : '' };
+          onDirectory?.(dir);
         } else if (arg === '-u' || arg === '--unset') i++;
         else if (!arg.startsWith('-') && !arg.includes('=')) break;
         i++;
@@ -192,9 +191,50 @@ function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]
     if (b === 'sudo') { i++; while (i < words.length && words[i]!.startsWith('-')) i++; continue; }
     break;
   }
+  return i;
+}
+
+/** D may execute normal shell writes. Inspect only actual Git hook overrides. */
+export function shellSkipsGitHooks(command: string, depth = 0, disabled = false): boolean {
+  if (depth > 8) return false;
+  const vars = new Map<string, string>();
+  const program = parseShellProgram(command);
+  for (const step of program.steps) {
+    if (step.substitutions.some(sub => shellSkipsGitHooks(sub, depth + 1, disabled))) return true;
+    const words = step.argv.map(word => expandWord(word, vars).value);
+    for (const assignment of step.assignments) {
+      if (!words.length) vars.set(assignment.name, expandWord(assignment, vars).value);
+    }
+    if (!words.length || words[0] === 'export') {
+      if (words[0] === 'export') {
+        for (const word of words.slice(1)) {
+          if (word.startsWith('HUSKY=')) vars.set('HUSKY', word.slice(6));
+        }
+      }
+      continue;
+    }
+    const offset = commandStart(words);
+    const argv = words.slice(offset);
+    const head = baseName(argv[0] ?? '');
+    const skip = disabled || vars.get('HUSKY') === '0' || words.slice(0, offset).includes('HUSKY=0')
+      || step.assignments.some(a => a.name === 'HUSKY' && a.value === '0');
+    if ((head === 'git' || head === 'git.exe') && skipsGitHooks(argv, skip)) return true;
+    if (['bash', 'sh', 'zsh', 'dash'].includes(head)) {
+      const flag = argv.findIndex(arg => /^-[a-z]*c[a-z]*$/.test(arg));
+      if (flag > 0 && argv[flag + 1] && shellSkipsGitHooks(argv[flag + 1]!, depth + 1, skip)) return true;
+    }
+  }
+  return false;
+}
+
+function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]): ShellGuardVerdict | null {
+  const words = rawWords.map((w) => w.value);
+  const i = commandStart(words, dir => {
+    ctx = { ...ctx, cwd: dir && !/[$~]/.test(dir) ? resolvePath(ctx.cwd, dir) : '' };
+  });
   const argv = words.slice(i);
   if (!argv.length) return null;
-  const head = base(argv[0]!);
+  const head = baseName(argv[0]!);
   const rawHead = rawWords[i]!;
   if (rawHead.dynamic && (head.includes('$') || head.includes('`'))) return deny('opaque', 'dynamic command head');
   if (head === 'eval') {

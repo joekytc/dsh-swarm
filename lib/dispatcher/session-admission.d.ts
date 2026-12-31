@@ -85,8 +85,10 @@ export declare function repairAdmission(storageDir: string, taskId: string, opts
  * @param storageDir 本插件的存储根（`config.storageDir` 展开后的绝对路径）。
  * @param taskId 任务 id；占位文件名由它派生。
  * @param staleAfterMs 陈旧占位回收阈值。
+ * @param reclaimDeadOwnerImmediately Only proven-dead valid owners bypass the age gate;
+ *   malformed or unverifiable artifacts still require staleAfterMs before quarantine.
  */
-export declare function acquireCreationAdmission(storageDir: string, taskId: string, staleAfterMs?: number, observe?: AdmissionObserver): CreationAdmission;
+export declare function acquireCreationAdmission(storageDir: string, taskId: string, staleAfterMs?: number, observe?: AdmissionObserver, reclaimDeadOwnerImmediately?: boolean): CreationAdmission;
 /** 占位文件是否仍然存在（诊断用）。 */
 export declare function admissionExists(storageDir: string, taskId: string): boolean;
 /** 读取占位内容（诊断用）。 */

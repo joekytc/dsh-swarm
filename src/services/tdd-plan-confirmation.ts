@@ -17,7 +17,7 @@ export type TddPlanConfirmationResult =
   | { ok: false; reason: 'service-unavailable' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' };
 /** Optional capability seam mirrors dsh-user-questions' agent-scoped request and cancellation contract. */
 export type UserQuestionsLike = {
-  ask(req: { agent?: unknown; signal?: AbortSignal; questions: Array<{ id: string; header: string; question: string; detail?: string; options?: Array<{ label: string; description?: string }> }> }):
+  ask(req: { agent?: unknown; signal?: AbortSignal; questions: Array<{ id: string; header: string; question: string; detail?: string; intent?: { kind: 'approval'; approve: string; reject: string }; options?: Array<{ label: string; description?: string }> }> }):
     Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }>;
 };
 
@@ -294,6 +294,13 @@ function formatClassifiedRunnerConstraint(value: string, kind: 'project-recommen
   const label = kind === 'project-recommendation' ? '拟分类：项目推荐；' : kind === 'user-requirement' ? '拟分类：用户要求；' : '';
   return label + formatRunnerConstraint(value);
 }
+function formatVerificationScope(scope: PolicyBody['verificationRequirements'][number]['scope']): string {
+  if (!scope) return '';
+  const target = scope.kind === 'files' ? scope.files.map(quoted).join('、')
+    : scope.kind === 'go-packages' ? scope.packages.map(quoted).join('、')
+      : `全仓门禁，对应用户要求第 ${scope.constraintIndex + 1} 项`;
+  return `；第 ${scope.repoIndex + 1} 仓；工作目录 ${quoted(scope.cwd)}；实际验证目标 ${target}`;
+}
 function formatEnvironmentEffect(value: string): string {
   if (value.startsWith('writeFile:')) return `计划写入文件：${quoted(value.slice('writeFile:'.length))}`;
   if (value.startsWith('installCommand:')) {
@@ -424,7 +431,7 @@ function policyFieldValues(policy: PolicyBody, supplement = false): PolicyFieldV
     `${grant.requestedRange}；${grant.scope === 'project-dev' ? '项目开发依赖' : '项目运行依赖'}；安装目录 ${grant.installDir}`, grant));
   policy.environmentEffects.forEach((value, index) => add('环境变化', `第 ${index + 1} 项`, formatEnvironmentEffect(value), value));
   policy.verificationRequirements.forEach((item, index) => add('验证方式', `${index + 1}. ${item.targetId} / ${item.layer}`,
-    `${item.method === 'automated' ? '自动验证' : item.method === 'docs-only' ? '只核对文档' : '按已批准缺口处理'}${item.gapId === null ? '' : `；对应缺口 ${item.gapId}`}`, item));
+    `${item.method === 'automated' ? '自动验证' : item.method === 'docs-only' ? '只核对文档' : '按已批准缺口处理'}${item.gapId === null ? '' : `；对应缺口 ${item.gapId}`}${formatVerificationScope(item.scope)}`, item));
   policy.exactFiles.forEach((path, index) => add('必须精确选择的验证文件', `${index + 1}. ${path}`, path));
   policy.gaps.forEach(gap => add('已知缺口', gap.id,
     `目标 ${gap.targetIds.join('、')}；${gap.reason}；替代方式 ${gap.alternatives.join('、') || '未列出'}；剩余风险 ${gap.remainingRisk}；环境 ${gap.environment.join('、') || '未列出'}`, gap));
@@ -585,7 +592,7 @@ export function formatPlanningPolicyApprovalCard(
   const grants = approvalList(policy.dependencyGrants, grant => `${quoted(grant.name)}（版本范围 ${quoted(grant.requestedRange)}；${grant.scope === 'project-dev' ? '项目开发依赖' : '项目运行依赖'}；安装目录 ${quoted(grant.installDir)}）`, '不授权新增依赖');
   const effects = approvalList(policy.environmentEffects, formatEnvironmentEffect, '策略未声明环境变化');
   const verifications = approvalList(policy.verificationRequirements,
-    item => `${quoted(item.targetId)}：${item.method === 'automated' ? '自动验证' : item.method === 'docs-only' ? '只核对文档' : '按已批准缺口处理'}；层级 ${quoted(item.layer)}${item.gapId === null ? '' : `；对应缺口 ${quoted(item.gapId)}`}`,
+    item => `${quoted(item.targetId)}：${item.method === 'automated' ? '自动验证' : item.method === 'docs-only' ? '只核对文档' : '按已批准缺口处理'}；层级 ${quoted(item.layer)}${item.gapId === null ? '' : `；对应缺口 ${quoted(item.gapId)}`}${formatVerificationScope(item.scope)}`,
     '策略未声明验证要求');
   const files = approvalList(policy.exactFiles, quoted, '未额外指定必须精确选择的验证文件；代码改动仍受需求范围和仓库规则约束');
   const gaps = approvalList(policy.gaps,
@@ -634,7 +641,7 @@ export function formatPlanningPolicyApprovalCard(
 }
 
 /** Races stores that have no signal parameter; an abandoned write can leave only an inert receipt artifact. */
-function awaitUntilAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+export function awaitUntilAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Operation cancelled'));
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => signal.removeEventListener('abort', onAbort);

@@ -3,10 +3,29 @@ import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { validateCurrentReviewCodeState } from '../../src/domain/review-completion.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
-import { currentReviewDeliveryCommit, currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { redExecutionHistory, currentReviewDeliveryCommit, currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { codeStateInputDigest } from '../../src/services/contract-execution.js';
 
 describe('T09 current review CodeState receiver boundary', () => {
+  it('keeps prior RED separate from current executions, sessions and review credit', async () => {
+    const f = contractFixture();
+    try {
+      const run = { ...f.run, origin: 'red-capture' as const };
+      f.index.runs.set(run.id, run);
+      const fact = { id: 'red', runId: run.id, category: 'expected-red' as const,
+        producer: 'system-adapter' as const, authorTaskId: null, authorSessionId: run.sessionId,
+        evidenceRefs: [], failureObligationIds: [], caseCount: 1, observedFiles: null, explanation: 'assertion' };
+      f.index.assessments.set(fact.id, fact);
+      const history = (revision: number) => redExecutionHistory(f.index, f.chainId, run.taskId,
+        run.policyRef, { ...run.planRef, revision });
+      expect(history(run.planRef.revision)).toMatchObject([{ sameContract: true }]);
+      expect(history(run.planRef.revision + 1)).toMatchObject([{ sameContract: false, runId: run.id }]);
+      expect(redExecutionHistory(f.index, f.chainId, 'another', run.policyRef, run.planRef)).toEqual([]);
+      f.index.assessments.set(fact.id, { ...fact, authorSessionId: 'wrong' });
+      expect(history(1)).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
   it('treats reordered identical inputs as one delivery and rejects actual changes', () => {
     const f = contractFixture();
     try {

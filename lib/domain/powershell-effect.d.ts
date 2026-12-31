@@ -11,3 +11,4 @@
  */
 import { type ShellGuardPolicy, type ShellGuardVerdict } from './command-effect.js';
 export declare function evaluatePowerShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict;
+export declare function powerShellSkipsGitHooks(command: string): boolean;

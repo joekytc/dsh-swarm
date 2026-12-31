@@ -127,6 +127,11 @@ export function pendingRevisions(state: Pick<BoardState, 'events'>): PendingRevi
   return facts;
 }
 
+export function revisionApprovalGuidance(candidateId: string): string {
+  return 'Revision ' + candidateId + ' awaits Ask Me approval in the D card session. '
+    + 'Open that D card or use /resume there to show Ask Me again. Only the user can approve.';
+}
+
 export function pendingRevision(state: BoardState, task: Task): string | null {
   if (task.status !== 'blocked' || task.assignee !== 'd' || task.mode !== 'execute') return null;
   return pendingRevisions(state)

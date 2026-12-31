@@ -190,6 +190,7 @@ export interface RoleDeliveryCurrentTarget {
 }
 
 export interface RoleDeliveryContext extends DeliveryContext {
+  runnerConstraints?: readonly string[];
   selectionIssue?: ReturnType<typeof greenSelectionIssue>;
   currentTarget?: RoleDeliveryCurrentTarget;
   roleBindings?: readonly RoleContractBinding[];
@@ -1548,7 +1549,9 @@ export function buildDeliverySkeleton(
       },
       execution_plan: {
         items: itemProperties ? [schemaSkeleton(itemProperties)] : [],
-        constraintEvidence: [],
+        constraintEvidence: (context.runnerConstraints ?? []).map((_, constraintIndex) => ({
+          constraintIndex, sourceRefs: [], explanation: '',
+        })),
         artifactRefs: [],
         bootstrap: [],
         dependencies: [],
@@ -1591,7 +1594,6 @@ export function buildDeliverySkeleton(
           itemId: item.id,
           selectedFiles: ['<file covered by this item>'],
           analysisEvidenceRefs: ['<evidence ref>'],
-          ...(item.method === 'automated' ? { greenRunRef: '<persisted GREEN run ref>' } : {}),
         })),
       },
       ...(context.featurePushRequired

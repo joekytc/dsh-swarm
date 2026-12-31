@@ -1,6 +1,6 @@
 import { canonicalDigest } from './execution-contract.js';
 import type { ContractIndex, ContractEvent, PlanProposalRecord, RecoveryCheckpoint } from './execution-contract.js';
-import { approvedRepoBindings, resolveContract, validatePolicy, validatePlan } from './contract-policy.js';
+import { acceptedVerificationExit, approvedRepoBindings, resolveContract, validatePolicy, validatePlan, verifiedItemScope } from './contract-policy.js';
 import { validProjectMethodSourceRef } from './project-method.js';
 
 export function emptyContractIndex(): ContractIndex {
@@ -54,7 +54,7 @@ function consumedApprovalMatches(index: ContractIndex, id: string, receipt = ind
 }
 
 // Caller authorization belongs to the service; this reducer checks immutable associations.
-export function applyContractEvent(index: ContractIndex, event: ContractEvent): ContractIndex {
+export function applyContractEvent(index: ContractIndex, event: ContractEvent, historicalDebit = false): ContractIndex {
  canonicalDigest(event);
  if (event.type === 'contract/docs-verified') {
   exact(event, 'type,chainId,verification');
@@ -100,6 +100,15 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   }
   const run = index.runs.get(a.runId);
   requireValid(!!run && run.chainId === event.chainId);
+  const scopedPolicy = index.policies.get(`${run!.policyRef.id}:${run!.policyRef.revision}`);
+  const scopedItem = index.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`)?.body.items.find(value => value.id === run!.itemId);
+  if (a.category === 'satisfied' && scopedPolicy && scopedItem && verifiedItemScope(scopedItem, scopedPolicy.body)) {
+   requireValid(a.producer === 'system-adapter' && a.authorSessionId === run!.sessionId && (a.caseCount ?? 0) > 0
+    && acceptedVerificationExit(run!, a, scopedItem, scopedPolicy.body)
+    && run!.process.signal === null && !run!.process.timedOut && !run!.process.aborted && run!.process.infrastructureError === null
+    && run!.stdout.complete && run!.stderr.complete && run!.before.inputCoverage === 'complete'
+    && canonicalDigest(run!.before) === canonicalDigest(run!.after));
+  }
   if (a.category === 'command-completed') {
    const item = index.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`)?.body.items.find(value => value.id === run!.itemId);
    requireValid(item?.verificationType !== 'test' && run!.origin !== 'red-capture'
@@ -143,7 +152,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(run!.process.exitCode !== null && run!.process.exitCode !== 0 && run!.process.signal === null && !run!.process.timedOut && !run!.process.aborted && run!.process.infrastructureError === null);
    requireValid(canonicalDigest(run!.before) === canonicalDigest(run!.after) && run!.before.inputCoverage === 'complete' && run!.before.inputs.every(input => input.complete));
    const active = index.active.get(event.chainId);
-   requireValid(!!active && canonicalDigest(active.policyRef) === canonicalDigest(run!.policyRef) && canonicalDigest(active.planRef) === canonicalDigest(run!.planRef));
+   requireValid(historicalDebit || (!!active && canonicalDigest(active.policyRef) === canonicalDigest(run!.policyRef) && canonicalDigest(active.planRef) === canonicalDigest(run!.planRef)));
    const plan = index.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`);
    const item = plan?.body.items.find(value => value.id === run!.itemId);
    requireValid(!!plan && canonicalDigest(plan!.ref) === canonicalDigest(run!.planRef) && canonicalDigest(plan!.body.policyRef) === canonicalDigest(run!.policyRef));

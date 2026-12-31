@@ -21,6 +21,37 @@ it('rejects a moved origin baseline then retries without changing the checkout',
   expect(git(repo, 'branch', '--show-current')).toBe('base');
   expect(git(repo, 'rev-parse', 'HEAD')).not.toBe(sha);
 });
+
+it('creates a worktree from a bare base branch while the main checkout stays on another branch', async () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'swarm-bootstrap-other-branch-')));
+  roots.push(workspace);
+  const repo = join(workspace, 'repo');
+  mkdirSync(repo);
+  git(repo, 'init', '-b', 'master');
+  git(repo, 'config', 'user.name', 'Fixture');
+  git(repo, 'config', 'user.email', 'fixture@example.invalid');
+  writeFileSync(join(repo, 'file.txt'), 'base\n');
+  git(repo, 'add', 'file.txt');
+  git(repo, 'commit', '-m', 'fixture');
+  const sha = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'switch', '-c', 'feat/current');
+  writeFileSync(join(repo, 'file.txt'), 'feature\n');
+  git(repo, 'add', 'file.txt');
+  git(repo, 'commit', '-m', 'feature work');
+  const binding: RepoBinding = {
+    repoDir: repo, commonGitDir: null, baselineSha: sha, baseBranch: 'master',
+    targetBranch: 'feat/work', mergeTarget: null, executionDir: join(repo, '.worktree', 'feat-work'),
+  };
+  await bootstrapDeliveryWorktrees([binding], workspace);
+  expect(git(repo, 'branch', '--show-current')).toBe('feat/current');
+  expect(git(binding.executionDir!, 'branch', '--show-current')).toBe('feat/work');
+  expect(git(binding.executionDir!, 'rev-parse', 'HEAD')).toBe(sha);
+
+  git(repo, 'switch', 'master');
+  git(repo, 'commit', '--allow-empty', '-m', 'master moved');
+  await expect(bootstrapDeliveryWorktrees([{ ...binding, targetBranch: 'feat/second', executionDir: join(repo, '.worktree', 'feat-second') }], workspace))
+    .rejects.toThrow(/baseline/i);
+});
 const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 function fixture() {
   const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'swarm-bootstrap-test-')));

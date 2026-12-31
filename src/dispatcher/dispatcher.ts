@@ -3,7 +3,7 @@ import { EventWaker } from './event-waker.js';
 import { Watchdog } from './watchdog.js';
 import { ChainStallWatchdog } from './stall-watchdog.js';
 import { logToFile } from './dispatcher-log.js';
-import { reconcileOrphanRunningTasks } from './reconcile.js';
+import { reconcileOrphanRunningTasks, withTaskOwnership } from './reconcile.js';
 import { verificationDeliveryDue } from './verification-delivery.js';
 import { readBoardSnapshotAsync, type KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
@@ -402,6 +402,10 @@ export class Dispatcher {
   }
 
   private async runV2Task(taskId: string, generation: number): Promise<void> {
+    return withTaskOwnership(this.logFile, taskId, () => this.runOwnedTask(taskId, generation));
+  }
+
+  private async runOwnedTask(taskId: string, generation: number): Promise<void> {
     let state = await readBoardSnapshotAsync(this.kanban);
     if (generation !== this.purgeGeneration) return;
     const task = state.tasks.get(taskId);

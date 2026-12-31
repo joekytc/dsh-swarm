@@ -4,7 +4,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { isRunnerOnlyAmendment, resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
-import { latestRecordedCodeDigest, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { redExecutionHistory, latestRecordedCodeDigest, reviewOutputRestricted, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type {
   ArtifactRef,
   ContractExecution,
@@ -16,7 +16,7 @@ import type { BoardState, Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 import { runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
-import { isTaskSessionIncarnation } from '../domain/session-rotation.js';
+import { hostSessionId, isTaskSessionIncarnation } from '../domain/session-rotation.js';
 
 export interface ContractExecutionFactoryInput {
   taskId: string;
@@ -65,7 +65,9 @@ function runFeedback(state: BoardState, request: RunRequest, runId: string) {
     if (category === 'true-test-failure') return 'Record the finding against the reviewed delivery with this run reference.';
     return 'Cite this run in the review and independently assess the approved scope and assertions.';
   })();
-  return { assessment: { runRef, category, nextAction } };
+  return { assessment: { runRef, category, nextAction,
+    caseCount: latest.caseCount, observedFiles: latest.observedFiles ?? null,
+    ...(request.origin === 'dt-recheck' ? { explanation: latest.explanation } : {}) } };
 }
 
 function recoveryCondition({ code, kind }: ContractFailure): string {
@@ -140,7 +142,7 @@ function sessionIdentity(exec: ToolExecContext | undefined, boundTaskId: string)
   const agentCwd = typeof header['cwd'] === 'string' && header['cwd'].trim()
     ? header['cwd'].trim()
     : null;
-  return { sessionId, agentCwd };
+  return { sessionId: hostSessionId(sessionId) ?? sessionId, agentCwd };
 }
 
 export function kanbanVerifyTool(deps: ContractToolDeps) {
@@ -225,7 +227,7 @@ function scopedTask(state: BoardState, caller: ToolCaller): Task {
 function requestRevisionTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_request_tdd_revision',
-    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Provide version 1 with a complete PlanBody and optional replacement PolicyBody. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. It notifies the owning top-level session to open Ask Me; this request never approves or resumes D.',
+    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Submit failureEvidence, impact, reason and candidate: {version: 1, planBody, policyBody?}. Use a complete PlanBody with unambiguous repository-relative source paths. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. This tool opens Ask Me in this D session and waits for the human decision; after it returns, end this turn. If approved, the system applies the amendment and resumes this same D card after the turn ends. Only the user can approve.',
     parameters: {
       // §4.4 tool table: 失效证据、可行候选、影响及理由.
       failureEvidence: { type: 'string', required: true },
@@ -304,28 +306,31 @@ function requestRevisionTool(deps: ContractToolDeps) {
           exact['failureEvidence'], exact['impact'], exact['reason'],
         ].join('\n'),
       }, caller.actor);
-      let ownerNoticeQueued = false;
+      let cardApprovalQueued = false;
       if (!alreadyRequested && deps.onRevisionRequested) {
         try {
-          ownerNoticeQueued = await deps.onRevisionRequested({
+          cardApprovalQueued = await deps.onRevisionRequested({
             chainId: task.chainId, taskId: task.id, candidateId: stored.id,
           });
         } catch {
-          ownerNoticeQueued = false;
+          cardApprovalQueued = false;
         }
       }
       return {
         candidateId: stored.id,
         artifact: stored.artifact,
         status: 'blocked-awaiting-approval',
-        ownerNoticeQueued,
-        guidance: ownerNoticeQueued
-          ? 'The owning top-level session received a system notice. It must open Ask Me for this exact candidate; this request itself is not approval.'
-          : 'The D card is blocked and the candidate is persisted, but the owning session could not be reached. Do not unblock D; the main session must open kanban_approve_tdd_revision for this exact candidate.',
+        ownerNoticeQueued: false,
+        cardApprovalQueued,
+        guidance: cardApprovalQueued
+          ? 'The Ask Me decision in this D session has resolved. End this turn now. If the user approved, the system applies the amendment and resumes this same D card after the turn ends; if declined or timed out, D stays blocked.'
+          : 'Keep D blocked. Reopen this D session or use /resume here to show Ask Me again. The command cannot approve.',
       } as unknown as JsonValue;
     },
   });
 }
+
+const developerEvidence = 'Use kanban_get_execution_contract {} for runs and assessments. D cannot read raw streams; use kanban_verify for missing verification, not kanban_complete.';
 
 async function inspectContract(
   service: KanbanService,
@@ -369,6 +374,7 @@ async function inspectContract(
     ? selectCurrentReviewEvidence(state, task.chainId, parent, resolved.value.policy.ref, resolved.value.plan.ref)
     : null;
   const reviewRuns = reviewed?.runs.map(decorateRun) ?? [];
+  const readable = reviewRuns.filter(run => !reviewOutputRestricted(resolved.value.plan?.body.items.find(item => item.id === run.itemId)));
   const reviewAssessments = reviewed
     ? [...index.assessments.values()].filter(assessment =>
       reviewed.runs.some(run => run.id === assessment.runId))
@@ -378,16 +384,22 @@ async function inspectContract(
       ok: true as const, chainId: task.chainId, task: pickTask(task), policy: resolved.value.policy,
       plan: resolved.value.plan, runs: runs.length > 0 ? runs : reviewRuns,
       assessments: runs.length > 0 ? assessments : reviewAssessments,
+      ...(caller.actor === 'd' ? { nextAction: developerEvidence } : {}),
       ...(caller.actor === 'dt' && task.assignee === 'dt' && task.mode === 'review-impl'
         ? {
           reviewRuns,
           reviewAssessments,
+          redExecutionHistory: parent ? redExecutionHistory(index, task.chainId, parent,
+            resolved.value.policy.ref, resolved.value.plan.ref) : [],
           ...(reviewRuns.length === 0
             ? {
               nextAction: 'No current d-gate run is bound to the reviewed delivery. Read the card evidence and use kanban_dt_recheck for an approved automated item; never read plugin-private paths directly.',
             }
             : {
-              nextAction: 'Cite these current runs; read a bound artifact with kanban_get_execution_contract({runId, stream}) or re-run one approved item with kanban_dt_recheck. Do not read plugin-private paths directly.',
+              nextAction: 'Cite reviewAssessments. ' + (readable.length
+                ? `Raw streams are available only for reviewed run IDs: ${readable.map(run => run.id).join(', ')}. `
+                : 'Raw test logs are restricted. ')
+                + 'Use kanban_dt_recheck for an approved independent check. Do not read plugin-private paths directly.',
             }),
         }
         : {}),
@@ -421,6 +433,11 @@ async function inspectContract(
       stream: options.stream, artifact: ref, content,
     };
   } catch (error) {
+    if (caller.actor === 'd' || (caller.actor === 'dt' && !readable.includes(run))) {
+      return { ok: false as const, kind: 'needs-evidence' as const, code: 'run-output-unavailable',
+        paths: ['artifacts'], evidenceRefs: [], nextAction: caller.actor === 'd' ? developerEvidence
+          : 'Use reviewAssessments from kanban_get_execution_contract {} or kanban_dt_recheck. Do not retry restricted streams.' };
+    }
     return typedFailure<never>('needs-evidence', 'run-output-unavailable', ['artifacts'],
       `The hash-bound output is unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -439,7 +456,7 @@ function pickTask(task: Task) {
 function inspectOnlyReadTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_get_execution_contract',
-    description: 'Read the persisted execution contract for the current bound task: approved policy, adopted plan, RunRecords and assessments. Call it with {} to read the whole contract, or with both runId and stream to read one complete, hash-bound stdout/stderr artifact of a run bound to this task. The tool derives identity and artifact paths from persisted facts; the model cannot choose arbitrary host paths.',
+    description: 'Read the approved policy, adopted plan, runs and assessments with {}. D uses the records only. DT may request {runId, stream} only for eligible current parent runs identified by the contract. Never open private artifact paths.',
     parameters: {
       ...(deps.readRunOutput ? {
         runId: { type: 'string', description: 'Persisted run ID; supply it together with stream to read one run output, or omit it to read the whole current contract.' },
@@ -589,7 +606,7 @@ function captureRedTool(deps: ContractToolDeps) {
 function dtRecheckTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_dt_recheck',
-    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Optional methodSourceRef may select an existing package test script or JSON methods.<name> argv declaration only when its source was approved as a project recommendation; the system validates the method and records actual argv. Arbitrary shell commands are rejected.',
+    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Omit methodSourceRef to run the approved argv. Use the returned assessment directly; raw test streams are restricted. Optional methodSourceRef may select an existing package test script or JSON methods.<name> argv declaration only when its source was approved as a project recommendation; the system validates the method and records actual argv. Arbitrary shell commands are rejected.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },

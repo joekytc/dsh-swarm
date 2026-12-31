@@ -31,6 +31,10 @@ export declare function buildOcrReviewTool(deps: {
     probeFn?: typeof probeOcr;
     managedReadyFn?: typeof managedProviderReady;
     cwd?: () => string;
+    deliveryRange?: (repo: string) => {
+        from: string;
+        to: string;
+    } | undefined;
     getCaller?: GetToolCaller;
     clock?: OcrToolClock;
     locks?: Map<string, OcrLockEntry>;

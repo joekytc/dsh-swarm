@@ -38,7 +38,7 @@ import {
   type PreparedReviewCompletion,
 } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision, UnresolvedGreen, unresolvedGreenRequests } from './contract-budget.js';
-import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validateProposedPlan, validatePolicy } from './contract-policy.js';
+import { acceptedVerificationExit, approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validateProposedPlan, validatePolicy } from './contract-policy.js';
 import { evaluatePPlanProposal } from './plan-proposal.js';
 import { wPublicationPhase } from './review-target.js';
 import {
@@ -62,7 +62,7 @@ import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
-import { classifyBlockDiagnosis, pendingRevision, recoveryAdapter } from './block-recovery.js';
+import { classifyBlockDiagnosis, pendingRevision, revisionApprovalGuidance, recoveryAdapter } from './block-recovery.js';
 import {
   matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
 } from './runtime-author-release-condition.js';
@@ -425,7 +425,7 @@ export interface CompletionPreflightIssue {
 
 const reviewCitationPath = 'metadata.review_evidence.issues[].refs';
 const reviewCitationFailure = /^checklist-review-refs-(?:invalid|out-of-scope):/;
-const reviewRefGuide = 'Use checklist or planned requirement IDs in issues[].refs. Put current evidence IDs in evidenceRefs. See kanban_completion_descriptor.systemFacts.reviewReferenceIndex.';
+const reviewRefGuide = 'Use checklist or planned requirement IDs in issues[].refs. Put current evidence IDs in evidenceRefs. Only approvedGapIds belong in gaps. Report unverified facts separately. See kanban_completion_descriptor.systemFacts.reviewReferenceIndex.';
 
 function pendingReviewIssue(role: Role, review: unknown): CompletionPreflightIssue | null {
   if (!isPlainRecord(review) || (role !== 'dt' && role !== 'pt')) return null;
@@ -1169,7 +1169,7 @@ export class KanbanService {
         || run.before.headSha !== target.commit || run.after.headSha !== target.commit
         || run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete'
         || canonicalDigest(run.before) !== canonicalDigest(run.after)
-        || run.process.exitCode !== 0 || run.process.signal !== null || run.process.timedOut
+        || !acceptedVerificationExit(run, assessment, item, policy.body) || run.process.signal !== null || run.process.timedOut
         || run.process.aborted || run.process.infrastructureError !== null
         || !run.stdout.complete || !run.stderr.complete
         || assessment.evidenceRefs.length === 0
@@ -2224,7 +2224,7 @@ export class KanbanService {
     runId: string,
     assessmentId: string,
     obligationIds: readonly string[],
-    options: { includeAssessmentEvent: boolean; assessment?: RunAssessment },
+    options: { includeAssessmentEvent: boolean; assessment?: RunAssessment; allowBoundHistory?: boolean },
   ): { admissions: ContractFailureAdmission[]; events: Omit<KanbanEvent, 'seq'>[] | null } {
     const reject = (reason: string): never => { throw new Error('contract failure admission rejected: ' + reason); };
     const contracts = state.contracts;
@@ -2263,8 +2263,10 @@ export class KanbanService {
       reject('run is stale or its input coverage is incomplete');
     }
     const active = contracts!.active.get(run!.chainId);
-    if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(run!.policyRef)
-      || canonicalDigest(active.planRef) !== canonicalDigest(run!.planRef)) {
+    const matchesActive = !!active && canonicalDigest(active.policyRef) === canonicalDigest(run!.policyRef)
+      && canonicalDigest(active.planRef) === canonicalDigest(run!.planRef);
+    if (!matchesActive && !(options.allowBoundHistory && lateBoundRun
+      && obligationIds.every(id => runtimeGreenWindowForRun(state, run!, id)))) {
       reject('run does not match the active policy and plan');
     }
     const plan = contracts!.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`);
@@ -2515,16 +2517,22 @@ export class KanbanService {
       && event.assessment.producer === 'system-adapter';
     const stored = storedContractEvent(event, systemAssessment ? null : taskId);
     if ((event.type === 'contract/publication-checkpoint' || event.type === 'contract/publication-recorded')
-      && event.publication.phase === 'w2'
-      && (event.type === 'contract/publication-recorded' || event.publication.step === 'requested' || event.publication.step === 'verified')) {
+      && (event.type === 'contract/publication-recorded' || event.publication.step === 'verified'
+        || (event.publication.phase === 'w2' && event.publication.step === 'requested'))) {
       await this.emitBatchAfterPreflight(null, state => {
         const task = state.tasks.get(event.publication.taskId);
         const contract = state.contracts ? resolveContract(state.contracts, event.chainId) : null;
         if (!task || task.chainId !== event.chainId || task.id !== taskId || task.status !== 'running'
           || !contract?.ok || !contract.value.plan
-          || canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])) {
-          throw new Error('W2 publication requires the current active plan and running task');
+          || (event.publication.phase === 'w2'
+            ? canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])
+            : wPublicationPhase(state, task) !== 'w3')) {
+          throw new Error(event.publication.phase.toUpperCase() + ' publication requires the current active plan and running task');
         }
+        const existing = event.type === 'contract/publication-recorded'
+          ? state.contracts?.publications.get(taskId)
+          : state.contracts?.pendingPublications.get(event.publication.requestId);
+        if (existing && canonicalDigest(existing) === canonicalDigest(event.publication)) return null;
         return [stored];
       }, true);
       return;
@@ -2569,12 +2577,26 @@ export class KanbanService {
         const assessedRun = event.type === 'contract/run-assessed'
           ? state.contracts?.runs.get(event.assessment.runId)
           : undefined;
+        if (event.type === 'contract/run-assessed' && assessedRun && systemAssessment) {
+          if (event.assessment.authorSessionId !== assessedRun.sessionId) {
+            throw new Error('runtime contract assessment crosses its recorded session');
+          }
+          const prior = [...(state.contracts?.assessments.values() ?? [])].find(value =>
+            value.runId === assessedRun.id && value.producer === 'system-adapter'
+            && value.authorSessionId === assessedRun.sessionId);
+          if (prior) {
+            if (canonicalDigest({ ...event.assessment, id: prior.id }) !== canonicalDigest(prior)) {
+              throw new Error('runtime contract assessment conflicts with the recorded result');
+            }
+            return null;
+          }
+        }
         if (event.type === 'contract/run-assessed' && assessedRun?.origin === 'd-gate'
           && event.assessment.category === 'true-test-failure'
           && event.assessment.failureObligationIds.length > 0) {
           const admission = this.contractFailureAdmission(
             state, event.assessment.runId, event.assessment.id, event.assessment.failureObligationIds,
-            { includeAssessmentEvent: false, assessment: event.assessment },
+            { includeAssessmentEvent: false, assessment: event.assessment, allowBoundHistory: true },
           );
           return [stored, ...(admission.events ?? [])];
         }
@@ -3262,7 +3284,7 @@ export class KanbanService {
         return null;
       }
       const pending = pendingRevision(state, currentTask);
-      if (pending) throw new Error(`A pending revision (${pending}) already exists. Resolve it through Ask Me in the owning session before requesting another.`);
+      if (pending) throw new Error(`A pending revision (${pending}) already exists. Resolve it through Ask Me in the current D card session before requesting another.`);
       return [
         storedContractEvent({
           type: 'contract/revision-requested',
@@ -3285,12 +3307,12 @@ export class KanbanService {
         }, t.id),
         this.blockedEvent(currentTask, input.reason, actor, {
           ...signedFailureFact('permission-denied', 'revision-approval-required', input.reason,
-            `Review candidate ${input.candidate.id} in the owning session using Ask Me before resuming D.`),
-          supplyAt: 'owning session / Ask Me',
+            `Review candidate ${input.candidate.id} in the D card session using Ask Me. Use /resume there only to reopen the dialog.`),
+          supplyAt: 'D card session / Ask Me',
         }),
         {
           chainId: t.chainId, taskId: t.id, kind: 'task/commented',
-          payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for the owning top-level session to open Ask Me. No approval has been recorded.` },
+          payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for Ask Me in this D card. Use /resume here to reopen the dialog. Only explicit user approval can resume D.` },
           author: 'system', at: Date.now(),
         },
       ];
@@ -3880,6 +3902,25 @@ export class KanbanService {
 
   /** 链级停滞终态（防线A，看门狗/V stall 超限专用机械记账）：executing → blocked。
    *  非 executing 调用即抛（fail-closed）；人工恢复=reopenChain（blocked 的唯一出边是 chain/reopened）。 */
+  async blockStalledPhase(chainId: string, observed: BoardState, reason: string, anchorId?: string): Promise<boolean> {
+    const lastSeq = observed.events.findLast(event => event.chainId === chainId)?.seq;
+    const emitted = await this.emitBatch(state => {
+      if (lastSeq === undefined || state.chains.get(chainId)?.status !== 'executing'
+        || state.events.findLast(event => event.chainId === chainId)?.seq !== lastSeq) return null;
+      const events: Omit<KanbanEvent, 'seq'>[] = [];
+      const at = Date.now();
+      if (anchorId && state.tasks.get(anchorId)?.chainId === chainId
+        && !state.events.some(event => event.taskId === anchorId && event.kind === 'task/commented'
+          && String(event.payload['body'] ?? '').startsWith('[create-failed]'))) {
+        const body = reason.startsWith('[create-failed]') ? reason : '[create-failed] ' + reason;
+        events.push({ chainId, taskId: anchorId, kind: 'task/commented', payload: { body }, author: 'system', at });
+      }
+      events.push({ chainId, taskId: null, kind: 'chain/blocked', payload: { reason }, author: 'system', at });
+      return events;
+    });
+    return emitted !== null;
+  }
+
   async blockChain(chainId: string, reason: string): Promise<void> {
     const chain = this.state.chains.get(chainId);
     if (!chain) throw new Error('unknown chain: ' + chainId);
@@ -6005,6 +6046,10 @@ export class KanbanService {
       skeleton,
       bindings: view.bindings,
       systemFacts: {
+        ...(view.role === 'p' ? {
+          runnerConstraints: context.runnerConstraints ?? [],
+          planGuidance: 'Use skeleton as metadata. Do not copy systemFacts or policyRef. For each runnerConstraints entry fill execution_plan.constraintEvidence with its zero-based constraintIndex, real sourceRefs and explanation.',
+        } : {}),
         policyRef: view.deliveryContext.currentPolicy?.ref ?? active?.policyRef ?? null,
         planRef: view.deliveryContext.currentTarget?.planRef ?? active?.planRef ?? null,
         currentTarget: view.deliveryContext.currentTarget ?? null,
@@ -7182,10 +7227,7 @@ export class KanbanService {
       if (pendingRevisionId) {
         failure = {
           ok: false, code: 'condition-unverified',
-          detail: `Revision ${pendingRevisionId} awaits Ask Me approval in the owning top-level session`
-            + (chain.ownerSessionId ? ` (${chain.ownerSessionId})` : '')
-            + `. Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(${pendingRevisionId}) `
-            + 'in that session to approve or decline the amendment, or leave the D card blocked.',
+          detail: revisionApprovalGuidance(pendingRevisionId),
         };
         return null;
       }

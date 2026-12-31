@@ -1,3 +1,4 @@
+import { pendingRevision } from '../domain/block-recovery.js';
 import { stableFailureCode } from '../domain/kanban-recovery.js';
 import { observeToolResult } from '../tools/tool-failure-context.js';
 /** setup 家族（agent-runner.ts 三拆之第二拆）：runTask 内 setup 闭包整体外迁为 createTaskSetup
@@ -238,7 +239,9 @@ export function createTaskSetup(
             return next();
           }
           (payload.agent as { cancel?: (cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) => void }).cancel?.({
-            kind: 'hook', reason: '本卡已阻塞，请查看看板或在本会话输入 /resume（可附描述）。',
+            kind: 'hook', reason: pendingRevision(state, boundTask)
+              ? '请在本 D 卡查看 Ask Me 计划修订审批，/resume 仅重开弹窗。'
+              : '本卡已阻塞，请查看看板或在本会话输入 /resume（可附描述）。',
           }, { keepInbox: false });
           throw new Error('[runtime:terminal-attempt] runtime task is blocked; only a fresh user dialogue turn is allowed');
         }
@@ -313,6 +316,9 @@ export function createTaskSetup(
         if (completedTask?.chainId === task.chainId
           && (chatting || blockedDialogue || completedTask.status === 'done' || completedTask.status === 'archived')) {
           if (!isCompletedRoleReadTool(execution.name) && !isRoleDialogueTool(execution.name) && !(blockedDialogue && execution.name === 'kanban_comment')) {
+            if (blockedDialogue && pendingRevision(completedState, completedTask)) {
+              throw new Error('请等待用户在本 D 卡的 Ask Me 审批计划修订。/resume 仅重开弹窗。');
+            }
             throw new Error(chatting || blockedDialogue
               ? '任务已中断或阻塞，当前仅可查询和对话。请在本会话输入 /resume 恢复执行。'
               : '任务已完成，当前角色会话不能修改任务或执行写操作。');

@@ -124,8 +124,10 @@ export declare class ContractPublicationService {
     private readonly deps;
     constructor(deps: ContractPublicationDependencies);
     verifyForCompletion(taskId: string, read: PublicationWriter['read']): Promise<void>;
+    private verifyOrRecover;
     private verifyReadbackSources;
     publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult>;
+    private serialized;
     private publishOnce;
     /** 把清单页链接写进待发布正文（V2 的 W:kb 任务）。其它任务原样返回。 */
     private withChecklistBackLink;

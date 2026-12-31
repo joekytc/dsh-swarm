@@ -56,6 +56,19 @@ export type ApprovedGap = Readonly<{
     remainingRisk: string;
     environment: readonly string[];
 }>;
+export type VerificationScope = Readonly<{
+    repoIndex: number;
+    cwd: string;
+} & ({
+    kind: 'files';
+    files: readonly string[];
+} | {
+    kind: 'go-packages';
+    packages: readonly string[];
+} | {
+    kind: 'repository';
+    constraintIndex: number;
+})>;
 export type PolicyBody = Readonly<{
     repo: RepoBinding;
     /** Additional approved repositories delivered by the same D card; `repo` stays the primary binding. */
@@ -73,6 +86,7 @@ export type PolicyBody = Readonly<{
         layer: string;
         method: 'automated' | 'docs-only' | 'approved-gap';
         gapId: string | null;
+        scope?: VerificationScope;
     }[];
     exactFiles: readonly string[];
     gaps: readonly ApprovedGap[];

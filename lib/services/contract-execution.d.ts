@@ -102,7 +102,7 @@ export interface ManagedContractExecution extends ContractExecution {
             spillPath?: string;
         };
     }): Promise<OperationResult<RunRecord>>;
-    /** Close a persisted interrupted pending run when its host observation is unavailable; never certifies a result. */
+    /** Settle a persisted request from its recorded run, or close it as unknown when the host observation is unavailable. */
     closeInterruptedRun(request: RunRequest): Promise<OperationResult<RunRecord>>;
 }
 export { executionArgv } from '../domain/contract-policy.js';

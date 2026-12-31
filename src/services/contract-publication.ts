@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { relative, sep } from 'node:path';
+import { recoverablePublication, writtenPublicationOf } from '../domain/kanban-recovery.js';
 import { contractW3PublicationBlockers } from '../domain/review-target.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
 import { verifiedNoCodeChangeEvidence, sourceLikeChangedFiles } from '../domain/delivery-evidence.js';
-import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, redExecutionHistory, redExecutionSummary, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { resolveContract, scopeNotice } from '../domain/contract-policy.js';
+import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import {
   canonicalDigest,
   type ArtifactRef,
@@ -16,7 +19,6 @@ import {
   type Ref,
   type RunRecord,
 } from '../domain/execution-contract.js';
-import { resolveContract } from '../domain/contract-policy.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { chainRepoSlug } from '../domain/memory.js';
 import {
@@ -47,22 +49,6 @@ export type PublicationPhase = 'w2' | 'w3';
 function samePublicationBody(written: string, readback: string): boolean {
   if (written === readback) return true;
   return written + '\n' === readback || written === readback + '\n';
-}
-
-/** 查找某次请求已落库的 written 检查点。 */
-function writtenPublicationOf(state: BoardState, taskId: string, requestId: string): PendingPublicationRecord | null {
-  const event = [...state.events].reverse().find(candidate =>
-    candidate.taskId === taskId
-    && candidate.kind === 'contract/publication-checkpoint'
-    && isRecord(candidate.payload)
-    && isRecord(candidate.payload['publication'])
-    && candidate.payload['publication']['requestId'] === requestId
-    && candidate.payload['publication']['step'] === 'written');
-  if (!event || !isRecord(event.payload) || !isRecord(event.payload['publication'])) return null;
-  const publication = event.payload['publication'] as unknown as PendingPublicationRecord;
-  const result = publication.result;
-  if (result?.complete !== true || result.path !== publication.pagePath || result.sha256 !== publication.contentDigest) return null;
-  return publication;
 }
 
 export interface PublicationWriter {
@@ -798,8 +784,38 @@ export class ContractPublicationService {
   }
 
   async verifyForCompletion(taskId: string, read: PublicationWriter['read']): Promise<void> {
+    return this.serialized(taskId, () => this.verifyOrRecover(taskId, read));
+  }
+
+  private async verifyOrRecover(taskId: string, read: PublicationWriter['read']): Promise<void> {
     const state = await this.deps.kanban.snapshot();
     const task = state.tasks.get(taskId);
+    const pending = recoverablePublication(state, taskId);
+    if (task && pending) {
+      requireRunningW(task, state);
+      const path = this.deps.mode === 'local' ? localPagePath(task, pending.contentDigest)
+        : remotePagePath(this.deps.pagePrefix ?? 'projects/', state, task, pending.contentDigest);
+      if (path !== pending.pagePath || pending.requestId !== `publication:${taskId}:${pending.phase}:${pending.contentDigest}`
+        || publicationPhase(state, task) !== pending.phase) throw fail('publication checkpoint identity changed');
+      const page = await read(path);
+      if (page.path !== path || !publicationBodyDigests(page.rawMd).includes(pending.contentDigest)) {
+        throw fail('publication readback mismatched; restore the original page before completing without content');
+      }
+      await this.verifyReadbackSources(taskId, page.rawMd, pending);
+      const result: ArtifactRef = { path, sha256: pending.contentDigest, mediaType: 'text/markdown', complete: true };
+      if (pending.step !== 'verified') {
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint', chainId: task.chainId,
+          publication: { ...pending, step: 'verified', result },
+        }, taskId);
+      }
+      await this.deps.kanban.appendContractEvent({
+        type: 'contract/publication-recorded', chainId: task.chainId,
+        publication: { taskId, phase: pending.phase, pagePath: path, contentDigest: pending.contentDigest,
+          sourceRefs: pending.sourceRefs, result },
+      }, taskId);
+      return;
+    }
     const record = state.contracts?.publications.get(taskId);
     if (!task || !record || record.taskId !== taskId || !record.result.complete
       || record.result.path !== record.pagePath || record.result.sha256 !== record.contentDigest) throw fail('publication receipt unavailable');
@@ -822,8 +838,12 @@ export class ContractPublicationService {
   }
 
   publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult> {
+    return this.serialized(taskId, () => this.publishOnce(taskId, content, writer));
+  }
+
+  private serialized<Result>(taskId: string, work: () => Promise<Result>): Promise<Result> {
     const previous = this.queues.get(taskId) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(() => this.publishOnce(taskId, content, writer));
+    const current = previous.catch(() => undefined).then(work);
     this.queues.set(taskId, current);
     return current.finally(() => {
       if (this.queues.get(taskId) === current) this.queues.delete(taskId);
@@ -837,7 +857,30 @@ export class ContractPublicationService {
     }
     // 清单页链接随正文一起落盘：回执摘要必须覆盖最终正文，
     // 否则发布后再补链接会改写已盖章的页面，收尾审计将无法自证。
+    const task = state.tasks.get(taskId);
+    const active = task && state.contracts?.active.get(task.chainId);
+    if (task && active?.planRef && publicationPhase(state, task) === 'w3') {
+      const source = selectFinalDParent(state, task.chainId, task.parents);
+      const evidence = source.ok ? selectCurrentReviewEvidence(state, task.chainId, source.finalD.id, active.policyRef, active.planRef) : null;
+      const notices = [...new Set((evidence?.assessments ?? []).map(scopeNotice).filter(Boolean))];
+      if (notices.length) {
+        const block = '\n\n## 验收范围外的失败（系统记录）\n\n' + notices.map(value => '- ' + value).join('\n') + '\n';
+        if (!content.includes(block)) content = content.trimEnd() + block;
+      }
+    }
     content = this.withChecklistBackLink(state, taskId, content);
+    if (task && active?.planRef && state.contracts && publicationPhase(state, task) === 'w3') {
+      const source = selectFinalDParent(state, task.chainId, task.parents);
+      const history = source.ok && redExecutionSummary(redExecutionHistory(state.contracts, task.chainId,
+        source.finalD.id, active.policyRef, active.planRef));
+      // Preserve the exact digest of pages written before history was included.
+      const original = sha256Utf8(content);
+      const previouslyWritten = state.contracts.publications.get(taskId)?.contentDigest === original
+        || [...state.contracts.pendingPublications.values()].some(row => row.taskId === taskId && row.contentDigest === original);
+      if (history && !previouslyWritten && !content.includes(history)) {
+        content = content.trimEnd() + '\n\n## RED 执行记录（系统核对）\n\n' + history + '\n';
+      }
+    }
     let context = await resolveTrustedPublicationContext({
       state,
       taskId,
@@ -884,21 +927,8 @@ export class ContractPublicationService {
         // 不能据此判定为冲突发布：只要先前检查点确实写过且页面仍可读，就恢复那次发布，
         // 而不是再写一次。
         const page = await this.observeOriginal(writer, otherPending.pagePath);
-        const writtenEvent = [...state.events].reverse().find(event =>
-          event.taskId === taskId && event.kind === 'contract/publication-checkpoint'
-          && isRecord(event.payload)
-          && isRecord(event.payload['publication'])
-          && event.payload['publication']['requestId'] === otherPending.requestId
-          && event.payload['publication']['step'] === 'written');
-        const writtenPublication = writtenEvent && isRecord(writtenEvent.payload)
-          && isRecord(writtenEvent.payload['publication'])
-          ? writtenEvent.payload['publication'] as unknown as PendingPublicationRecord
-          : null;
-        const durableResult = writtenPublication?.result?.complete === true
-          && writtenPublication.result.path === writtenPublication.pagePath
-          && writtenPublication.result.sha256 === writtenPublication.contentDigest
-          ? writtenPublication.result
-          : null;
+        const writtenPublication = writtenPublicationOf(state, taskId, otherPending.requestId);
+        const durableResult = writtenPublication?.result;
         // 回读正文允许最多一个末尾换行差异，与写入侧的容忍规则一致。
         const exactDigestMatch = page.kind === 'matching'
           && sha256Utf8(page.rawMd) === durableResult?.sha256;

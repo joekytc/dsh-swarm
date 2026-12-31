@@ -42,6 +42,7 @@ class SessionAdmissionLostError extends Error {
 }
 
 class W3AcceptancePendingError extends Error {}
+class SupersededDispatch extends Error {}
 
 /** 瞬时基础设施错误（会话 live 锁/网络超时）与任务质量失败区分——infra 不计入 attempts 重试预算。 */
 function isInfraError(err: unknown): boolean {
@@ -602,7 +603,7 @@ export class AgentRunner {
           const attempt = currentState.runtime.attempts.get(runtimeAttemptKey(runtimeIdentity));
           if (currentState.tasks.get(taskId)?.status !== 'ready' || current?.roundId !== runtimeIdentity.roundId
             || current.attemptId !== runtimeIdentity.attemptId || current.interruptionId || attempt?.status !== 'reserved') {
-            throw new Error('runtime dispatch became stale before session creation or resume');
+            throw new SupersededDispatch('runtime dispatch became stale before session creation or resume');
           }
           const w3Blocker = this.kanban.runtimeW3AdmissionBlocker(taskId);
           if (w3Blocker) throw new W3AcceptancePendingError('W3 admission is no longer current: ' + w3Blocker);
@@ -705,7 +706,7 @@ export class AgentRunner {
         }
         // 会话已落盘并写下回执 → 占位由外层 finally 释放，后续轮次按回执走 resume。
       } catch (err) {
-        if (err instanceof W3AcceptancePendingError) return;
+        if (err instanceof W3AcceptancePendingError || err instanceof SupersededDispatch) return;
         // claim/buildContext/spawn 失败也走 failed（attempts 递增）→ 调度器重派/看门狗熔断；不再让任务永久 claimed
         const detail = err instanceof Error ? err.stack ?? String(err) : String(err);
         console.error('[dsh-swarm][debug] runner spawn error ' + taskId + ': ' + detail);

@@ -1,3 +1,6 @@
+import { blockReviewState } from "../../src/dispatcher/v-session.js";
+import { queueCardRevision, queueCardRevisionAnswer } from "../../src/services/card-revision-approval.js";
+import { installRoleResumeCommand } from "../../src/dispatcher/role-resume-command.js";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -466,7 +469,8 @@ describe("v2 D method revision request (T08 D-1)", () => {
       expect(service.snapshotSync().contracts!.active.get(chain.id)?.planRef).toEqual(planRef);
       expect(service.snapshotSync().contracts!.revisionApprovals.has(candidate.id)).toBe(false);
       expect(ordinary).toMatchObject({ ok: false, code: "condition-unverified" });
-      expect((ordinary as { detail?: string }).detail).toContain(`kanban_approve_tdd_revision(${candidate.id})`);
+      expect((ordinary as { detail?: string }).detail).toContain(candidate.id);
+      expect((ordinary as { detail?: string }).detail).toContain("D card session");
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
       expect(service.snapshotSync().events).toEqual(pending.events);
       expect(block.payload.failureFact).toMatchObject({ disposition: "blocked", owner: "human-decision" });
@@ -798,7 +802,9 @@ describe("v2 D method revision request (T08 D-1)", () => {
     }
   });
 
-  it.each([false, true])("asks the user through Ask Me and resumes the same anchored D task for a real scope change (earlier code=%s)", async hasEarlierCode => {
+  it.each(["owner", "owner-earlier", "card", "reopen", "decline-retry", "disposed", "replaced", "reload"] as const)("asks through Ask Me and resumes the same anchored D task (%s)", async entry => {
+    const cardEntry = entry !== "owner" && entry !== "owner-earlier";
+    const hasEarlierCode = entry === "owner-earlier";
     const dir = mkdtempSync(join(tmpdir(), "v2-revision-main-ask-me-"));
     const artifactDir = join(dir, "contract-artifacts");
     mkdirSync(artifactDir);
@@ -813,9 +819,17 @@ describe("v2 D method revision request (T08 D-1)", () => {
       terminals: { list(owner: unknown): Array<{ sessionId: string }>; kill(owner: unknown, id: string, reason: string): Promise<boolean>; hasOwnerActivity(owner: unknown): boolean };
       subagents: { listDescendants(id: string): Promise<unknown[]> };
     } | undefined;
+    const listeners = new Map<string, Array<(payload: unknown) => void>>();
+    const cleanups: Array<() => void> = [];
     const buildTool = (questions: { ask: (request: { questions: Array<{ id: string; header: string; question: string; detail?: string }> }) => Promise<unknown> }) => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       const ctx = {
+        ...(cardEntry ? {
+          on(name: string, listener: (payload: unknown) => void) {
+            listeners.set(name, [...(listeners.get(name) ?? []), listener]);
+          },
+          effect(setup: () => () => void) { cleanups.push(setup()); },
+        } : {}),
         get(key: string) {
           if (key === "tools") return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registry.push(def); return () => {}; } };
           if (key === "kanban") return { service, contractExecutionForTool: async () => ({ verifyRevisionSnapshot: async () => true, dispose: async () => {} }) };
@@ -840,15 +854,18 @@ describe("v2 D method revision request (T08 D-1)", () => {
       let agentStatus = "running";
       const hostAgent = {
         id: identity.sessionId,
+        session: { header: { id: identity.sessionId } },
         get status() { return agentStatus; },
         cancel: vi.fn(() => { agentStatus = "idle"; }),
         whenIdle: vi.fn(async () => {}),
       };
-      bindRuntimeIdentity(hostAgent, identity);
+      if (entry !== "reopen") bindRuntimeIdentity(hostAgent, identity);
+      let liveAgent = hostAgent;
+      let registered = !cardEntry || entry === "reload";
       runtimeHost = {
         agents: {
-          get: (id: string) => id === hostAgent.id ? hostAgent : undefined,
-          list: () => [hostAgent],
+          get: (id: string) => registered && id === hostAgent.id ? liveAgent : undefined,
+          list: () => registered ? [liveAgent] : [],
           isOwnedBy: () => false,
         },
         terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
@@ -915,19 +932,76 @@ describe("v2 D method revision request (T08 D-1)", () => {
       };
       await service.requestRevision({ taskId: d.id, candidate, reason: "confirmed target drift" }, "d");
 
-      const ask = vi.fn(async (_request: { questions: Array<{ id: string; header: string; question: string; detail?: string }> }) => ({
-        answers: [{ id: "tdd-revision-approval", selected: ["批准变更并继续原 D 卡"] }],
-      }));
+      let releaseAnswer!: () => void;
+      const waiting = new Promise<void>(resolve => { releaseAnswer = resolve; });
+      let attempts = 0;
+      const ask = vi.fn(async (_request: { questions: Array<{ id: string; header: string; question: string; detail?: string }> }) => {
+        attempts++;
+        if (entry === "disposed" || entry === "replaced") await waiting;
+        const reject = entry === "decline-retry" && attempts === 1;
+        return { answers: [{ id: "tdd-revision-approval", selected: [reject ? "拒绝并保持原卡阻塞" : "批准变更并继续原 D 卡"] }] };
+      });
       const tool = buildTool({ ask })!;
       const exec = { agent: { session: { header: { id: "owner", agentPreset: "swarm", cwd: dir } } } };
-      const result = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
-
-      expect(ask).toHaveBeenCalledTimes(1);
+      if (cardEntry) {
+        expect(blockReviewState(service.snapshotSync(), d.id).awaitingApproval).toBe(true);
+        registered = true;
+        expect(queueCardRevision(service, d.id, candidateId, { ...hostAgent })).toBe(false);
+        expect(queueCardRevision(service, d.id, "wrong-candidate", hostAgent)).toBe(false);
+        if (entry === "card") {
+          hostAgent.whenIdle.mockImplementationOnce(() => waiting);
+          expect(queueCardRevision(service, d.id, candidateId)).toBe(true);
+          expect(queueCardRevision(service, d.id, candidateId)).toBe(true);
+          // Mira renders user-questions only while a turn is active: the dialog
+          // must be presented before the requesting turn goes idle, while the
+          // apply still waits for that turn to finish.
+          await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+          expect(hostAgent.cancel).not.toHaveBeenCalled();
+          releaseAnswer();
+        }
+        agentStatus = "idle";
+        if (entry !== "card" && entry !== "reload") {
+          for (const listener of listeners.get("agent/created") ?? []) listener({ agent: hostAgent });
+        }
+        await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+        expect(ask.mock.calls[0]?.[0]).toMatchObject({ agent: hostAgent });
+        if (entry === "disposed" || entry === "replaced") {
+          if (entry === "disposed") {
+            for (const listener of listeners.get("agent/disposed") ?? []) listener({ agent: hostAgent });
+          } else liveAgent = { ...hostAgent };
+          releaseAnswer();
+          await new Promise(resolve => setImmediate(resolve));
+          expect(hostAgent.cancel).not.toHaveBeenCalled();
+          expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+          expect(service.snapshotSync().contracts!.revisionApprovals.has(candidateId)).toBe(false);
+          return;
+        }
+        if (entry === "decline-retry") {
+          await vi.waitFor(() => expect(service.snapshotSync().events.some(e =>
+            e.taskId === d.id && e.kind === "task/commented" && String(e.payload.body).includes("declined"))).toBe(true));
+          expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+          expect(service.snapshotSync().contracts!.revisionApprovals.has(candidateId)).toBe(false);
+          type Command = { handler(input: unknown): Promise<{ kind: string; text: string }> };
+          let command!: Command;
+          const commands = { register(def: Command) { command = def; } };
+          installRoleResumeCommand({ agent: hostAgent, agentCtx: { get: () => commands },
+            taskId: d.id, kanban: service, ctx: {} as never });
+          const retry = await command.handler({ commandId: "retry", agent: hostAgent, rawInput: "批准" });
+          expect(retry.kind).toBe("success");
+          expect(retry.text).toContain("Ask Me");
+        }
+        await vi.waitFor(() => expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready"));
+      } else {
+        const result = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true, candidateId, taskId: d.id, approvalPersisted: true });
+      }
+      expect(ask).toHaveBeenCalledTimes(entry === "decline-retry" ? 2 : 1);
       const askRequest = ask.mock.calls[0]![0] as { questions: Array<{ id: string; header: string; question: string; detail?: string }> };
       expect(askRequest.questions).toHaveLength(1);
       expect(askRequest.questions[0]).toMatchObject({
         id: "tdd-revision-approval",
         header: "D 目标/权限变更确认",
+        intent: { kind: "approval", approve: "批准变更并继续原 D 卡", reject: "拒绝并保持原卡阻塞" },
       });
       expect(askRequest.questions[0]!.question).toContain("原 D 卡");
       const presented = JSON.parse(askRequest.questions[0]!.detail!);
@@ -938,7 +1012,6 @@ describe("v2 D method revision request (T08 D-1)", () => {
         previous: { policy: { body: { targets: [{ text: policyBody.targets[0]!.text }] } } },
         proposed: { policy: { body: { targets: [{ text: changedPolicyBody.targets[0]!.text }] } } },
       });
-      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, candidateId, taskId: d.id, approvalPersisted: true });
       expect(hostAgent.cancel).toHaveBeenCalledTimes(1);
       expect(agentStatus).toBe("idle");
 
@@ -946,6 +1019,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       expect(after.chains.has(chain.id)).toBe(true);
       expect([...after.tasks.values()].filter(task => task.chainId === chain.id && task.assignee === "d")).toHaveLength(1);
       expect(after.tasks.get(d.id)?.status).toBe("ready");
+      expect(blockReviewState(after, d.id).awaitingApproval).toBe(false);
       expect(after.contracts!.active.get(chain.id)?.policyRef).toEqual(changedPolicyRef);
       const approval = [...after.contracts!.approvals.values()].find(value => value.candidateDigest === candidate.ref.digest);
       expect(approval).toMatchObject({ source: "userQuestions", decision: "approved", context: { taskId: d.id, chainId: chain.id, codeDigest: codeState.inputDigest } });
@@ -978,7 +1052,147 @@ describe("v2 D method revision request (T08 D-1)", () => {
         expect(revisionLine.length, '批准修订行必须保持单行可读').toBeLessThan(1200);
       }
       expect(after.contracts!.consumedApprovals.get(approval!.id)).toBe(canonicalDigest(approval));
+      if (cardEntry) {
+        expect(after.events.filter(e => e.kind === "task/unblocked" && e.taskId === d.id)).toHaveLength(1);
+        expect(queueCardRevision(service, d.id, candidateId)).toBe(false);
+        await service.claimTask(d.id, "system");
+        await service.recordRevisionActivation({ candidateId, outcome: "activated" }, "system");
+        const activated = service.snapshotSync();
+        expect(activated.tasks.get(d.id)?.status).toBe("running");
+        expect(activated.contracts!.recoveries.get("revision:" + candidateId)?.step).toBe("activated");
+      }
     } finally {
+      for (const cleanup of cleanups) cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("presents Ask Me in the active D turn and reopens it from a Mira user message", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-mira-card-"));
+    const artifactDir = join(dir, "contract-artifacts");
+    mkdirSync(artifactDir);
+    const artifacts = new FileContractArtifactStore(artifactDir);
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")),
+      undefined, () => "acceptance",
+    );
+    const listeners = new Map<string, Array<(payload: unknown, event?: unknown) => void>>();
+    const cleanups: Array<() => void> = [];
+    try {
+      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(
+        service, dir, new MemoryExecutionArtifacts(), true, false,
+      );
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.claimTask(d.id, "system");
+      let agentStatus = "running";
+      const hostAgent = {
+        id: identity.sessionId,
+        session: { header: { id: identity.sessionId } },
+        get status() { return agentStatus; },
+        cancel: vi.fn(() => { agentStatus = "idle"; }),
+        whenIdle: vi.fn(async () => {}),
+      };
+      bindRuntimeIdentity(hostAgent, identity);
+      service.setContractArtifactStore(artifacts);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-mira", "run-mira", "e".repeat(64));
+
+      let releaseAnswer!: () => void;
+      const answerGate = new Promise<void>(resolve => { releaseAnswer = resolve; });
+      let firstEntered!: () => void;
+      const firstAsked = new Promise<void>(resolve => { firstEntered = resolve; });
+      let secondEntered!: () => void;
+      const secondAsked = new Promise<void>(resolve => { secondEntered = resolve; });
+      let askCount = 0;
+      const ask = vi.fn(async () => {
+        askCount += 1;
+        if (askCount === 1) {
+          firstEntered();
+          return new Promise<never>(() => {});
+        }
+        secondEntered();
+        await answerGate;
+        return { answers: [{ id: "tdd-revision-approval", selected: ["批准变更并继续原 D 卡"] }] };
+      });
+      const agents = {
+        get: (id: string) => id === identity.sessionId ? hostAgent : undefined,
+        list: () => [hostAgent],
+        isOwnedBy: () => false,
+      };
+      const ctx = {
+        on(name: string, listener: (payload: unknown, event?: unknown) => void) {
+          listeners.set(name, [...(listeners.get(name) ?? []), listener]);
+        },
+        effect(setup: () => () => void) { cleanups.push(setup()); },
+        get(key: string) {
+          if (key === "tools") return { register: () => () => {} };
+          if (key === "kanban") return {
+            service,
+            contractExecutionForTool: async () => ({ verifyRevisionSnapshot: async () => true, dispose: async () => {} }),
+          };
+          if (key === "userQuestions") return { ask };
+          if (key === "agents") return agents;
+          if (key === "terminals") return { list: () => [], kill: async () => true, hasOwnerActivity: () => false };
+          if (key === "subagents") return { listDescendants: async () => [] };
+          return undefined;
+        },
+      };
+      registerMainSessionTools(ctx as never, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never, { contractArtifactStore: artifacts });
+      // Let the startup restore pass see the pre-request state, as in production.
+      await new Promise(resolve => setImmediate(resolve));
+
+      const changedPolicyBody: PolicyBody = {
+        ...policyBody,
+        targets: [{ ...policyBody.targets[0]!, text: "Preserve behavior after the newly confirmed requirement" }],
+      };
+      const changedPolicyRef = { ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(changedPolicyBody) };
+      const proposal = { version: 1 as const, policyBody: changedPolicyBody, planBody: { ...planBody, policyRef: changedPolicyRef } };
+      const candidateId = "rev-mira-card";
+      const artifact = await artifacts.putJson({
+        failureEvidence: "D found a newly confirmed target requirement.",
+        candidate: proposal,
+        impact: "The same D task must preserve the newly confirmed target.",
+        reason: "The approved target text is incomplete.",
+      });
+      const candidate: RevisionCandidateRecord = {
+        id: candidateId,
+        ref: { id: candidateId, revision: 1, digest: canonicalDigest(proposal) },
+        artifact, requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "confirmed requirement drift" }, "d");
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+
+      // A startup/restore Ask Me asked outside any turn can be invisible to
+      // Mira. It must not make the next active turn wait for its timeout.
+      for (const listener of listeners.get("agent/created") ?? []) listener({ agent: hostAgent });
+      await firstAsked;
+      expect(ask).toHaveBeenCalledTimes(1);
+
+      // Non-user messages (for example the system revision notice) must not open Ask Me.
+      for (const listener of listeners.get("session/event") ?? []) {
+        listener({ id: identity.sessionId }, { type: "user/message", data: { source: { kind: "dsh-swarm-revision-notice" } } });
+      }
+      await new Promise(resolve => setImmediate(resolve));
+      expect(ask).toHaveBeenCalledTimes(1);
+
+      // Mira delivers `/resume` or typed agreement as an ordinary user message
+      // while the card's turn is active; Ask Me must open inside that turn.
+      for (const listener of listeners.get("session/event") ?? []) {
+        listener({ id: identity.sessionId }, { type: "user/message", data: { source: { kind: "user" } } });
+      }
+      await secondAsked;
+      expect(ask).toHaveBeenCalledTimes(2);
+      expect(hostAgent.cancel).not.toHaveBeenCalled();
+      releaseAnswer();
+
+      await vi.waitFor(() => expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready"));
+      expect(hostAgent.cancel).toHaveBeenCalledTimes(1);
+      expect([...service.snapshotSync().contracts!.approvals.values()]
+        .filter(value => value.candidateDigest === candidate.ref.digest)).toHaveLength(1);
+    } finally {
+      for (const cleanup of cleanups) cleanup();
       rmSync(dir, { recursive: true, force: true });
     }
   });

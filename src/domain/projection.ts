@@ -15,6 +15,7 @@ import {
   runtimeAttemptKey,
   runtimeBlockedDispositionActionDigest,
   runtimeBlockedDispositionQuiescenceDigest,
+  runtimeGreenWindowForRun,
   runtimeTargetKey,
   validateRuntimeIdentity,
   type RuntimeBlockedDispositionReceipt,
@@ -488,7 +489,13 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       }
     }
     assertContractTaskBindings(state, ev, contractEvent);
-    const contracts = applyContractEvent(state.contracts ?? emptyContractIndex(), contractEvent);
+    const historicalDebitRun = contractEvent.type === 'contract/failure-ledger-recorded'
+      && contractEvent.entry.action === 'debit'
+      ? state.contracts?.runs.get(contractEvent.entry.runId)
+      : undefined;
+    const historicalDebit = !!historicalDebitRun && contractEvent.type === 'contract/failure-ledger-recorded'
+      && !!runtimeGreenWindowForRun(state, historicalDebitRun, contractEvent.entry.obligationId);
+    const contracts = applyContractEvent(state.contracts ?? emptyContractIndex(), contractEvent, historicalDebit);
     assertPublicationEnvelope(state, ev, contractEvent);
     next.contracts = contracts;
     return next;

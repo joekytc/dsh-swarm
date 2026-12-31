@@ -629,13 +629,18 @@ export class VOrchestrator {
 
   /** stall 自动再唤醒（≤3 次）。同链 pending 幂等；建卡成功（stallCount=0）后到期的
    *  re-wake 自动作废（回调内按 stallCount 判空跳过）。 */
-  private scheduleRewake(chainId: string, stallCount: number): void {
-    if (this.rewakeTimers.has(chainId)) return;
+  private scheduleRewake(chainId: string, stallCount: number, recheck = false): void {
+    const pending = this.rewakeTimers.get(chainId);
+    if (pending) {
+      if (!recheck) return;
+      clearTimeout(pending);
+      this.rewakeTimers.delete(chainId);
+    }
     const delay = VOrchestrator.STALL_REWAKE_DELAY_MS * stallCount;
     const timer = setTimeout(() => {
       this.rewakeTimers.delete(chainId);
       const orch = this.orchestrations.get(chainId);
-      if (!orch || (orch.stallCount ?? 0) === 0) return; // 已建卡成功 → 作废
+      if (!orch || (!recheck && (orch.stallCount ?? 0) === 0)) return; // 已建卡成功 → 作废
       this.wakeV(chainId).catch((err) => console.error('[dsh-swarm][debug] stall re-wake failed chain=' + chainId + ': ' + String(err)));
     }, delay);
     this.rewakeTimers.set(chainId, timer);
@@ -727,8 +732,10 @@ export class VOrchestrator {
     const blockEpochs = new Map<string, number>();
     for (const task of state.tasks.values()) {
       if (task.chainId !== chainId || task.status !== 'blocked') continue;
-      const { blockSeq, reviewed } = blockReviewState(state, task.id);
-      if (reviewed) continue;
+      const { blockSeq, reviewed, awaitingApproval } = blockReviewState(state, task.id);
+      // The card already has an authoritative decision prompt. A generic
+      // blocked-review turn can suggest an invalid ordinary unblock.
+      if (reviewed || awaitingApproval) continue;
       blockedReview.push(task);
       blockEpochs.set(task.id, blockSeq);
     }
@@ -1136,12 +1143,26 @@ export class VOrchestrator {
         });
 
       // 配置错 fail-fast（P0-4）：模型/effort/模板变量错误重派必撞同一错误——本轮直接链级 block，
-      // 不重试、不 rewake；transient/unknown 仍走下方既有 stall 路径。
+      // 不重试、不 rewake；transient 中断 attempt 等待人工继续；unknown 仍走下方既有 stall 路径。
       const turnAbort = turnError
         ? { code: (turnError as { code?: string }).code ?? null, message: String(turnError) }
         : agent ? lastTurnErrorOf(agent) : null;
       const configError = turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'config' ? turnAbort : null;
-      if (committedState && !committedReceipt && turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) !== 'unknown') {
+      if (configError && !committedReceipt) {
+        const detail = (configError.code ?? 'UNKNOWN') + ': ' + (configError.message || 'unknown turn error');
+        console.error('[dsh-swarm][debug] V config error (fail-fast) chain=' + chainId + ' phase=' + orch.phase + ': ' + detail);
+        const pending = this.rewakeTimers.get(chainId);
+        if (pending) { clearTimeout(pending); this.rewakeTimers.delete(chainId); }
+        try {
+          const blocked = await this.kanban.blockStalledPhase(chainId, committedState, `[config-error] 阶段 ${orch.phase} 编排会话 turn 中止（配置类，已停止重试）: ${detail}。`
+            + describeConfigError(configError.code, configError.message));
+          if (!blocked) this.scheduleRewake(chainId, 1, true);
+        } catch (err) {
+          console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
+        }
+        return;
+      }
+      if (committedState && !committedReceipt && turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'transient') {
         const target = { kind: 'orchestration' as const, chainId, phase: orch.phase as RuntimePhase };
         const current = committedState.runtime.currentByTarget.get(runtimeTargetKey(target));
         const identity = [...committedState.runtime.attempts.values()].find(attempt =>
@@ -1151,19 +1172,6 @@ export class VOrchestrator {
           id: randomUUID(), identity, target, code: 'model-unavailable', category: 'environment-unavailable',
           source: 'host', confidence: 'verified', detail: turnAbort.message.slice(0, 2000), evidenceRefs: [],
         });
-        return;
-      }
-      if (configError && !committedReceipt) {
-        const detail = (configError.code ?? 'UNKNOWN') + ': ' + (configError.message || 'unknown turn error');
-        console.error('[dsh-swarm][debug] V config error (fail-fast) chain=' + chainId + ' phase=' + orch.phase + ': ' + detail);
-        const pending = this.rewakeTimers.get(chainId);
-        if (pending) { clearTimeout(pending); this.rewakeTimers.delete(chainId); }
-        try {
-          await this.kanban.blockChain(chainId, `[config-error] 阶段 ${orch.phase} 编排会话 turn 中止（配置类，已停止重试）: ${detail}。`
-            + describeConfigError(configError.code, configError.message));
-        } catch (err) {
-          console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
-        }
         return;
       }
 
@@ -1233,16 +1241,15 @@ export class VOrchestrator {
           const freshChainTasks = [...committedState.tasks.values()]
             .filter((t) => t.chainId === chainId && !isReplacedTask(t));
           const anchor = freshChainTasks.filter((t) => terminal.includes(t.status)).at(-1) ?? freshChainTasks.at(-1);
-          if (anchor) {
-            if (!committedState.events.some((e) => e.taskId === anchor.id && e.kind === 'task/commented' && String(e.payload['body'] ?? '').startsWith('[create-failed]'))) {
-              await this.kanban.comment(anchor.id, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}，已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次）。原因：${cause.detail}。请按该原因核对工具 schema 或模型输出后人工处理。`, 'system');
-            }
-          } else {
-            console.error(`[dsh-swarm][debug] V create-failed (zero tasks, no anchor card to comment): chain=${chainId} phase=${orch.phase} stallCount=${orch.stallCount} — 已置链级 blocked（防线A）`);
-          }
-          // 防线A：超限不再只显形评论——零任务链从此有数据侧终态（人工恢复=kanban_reopen_chain）
           try {
-            await this.kanban.blockChain(chainId, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}），已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次；原因：${cause.detail}`);
+            const blocked = await this.kanban.blockStalledPhase(chainId, committedState, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}），已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次；原因：${cause.detail}`, anchor?.id);
+            if (blocked && !anchor) {
+              console.error(`[dsh-swarm][debug] V create-failed (zero tasks, no anchor card to comment): chain=${chainId} phase=${orch.phase} stallCount=${orch.stallCount} — 已置链级 blocked（防线A）`);
+            }
+            if (!blocked) {
+              orch.stallCount = 0;
+              this.scheduleRewake(chainId, 1, true);
+            }
           } catch (err) {
             console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
           }

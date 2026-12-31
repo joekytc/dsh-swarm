@@ -18,7 +18,7 @@ import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js'
 import { delegationT12TraceResults } from '../domain/delegation.js';
 import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
 import type { EvidenceCheckSummary, GateV2HookContext, GateV2HookResult } from '../domain/kanban-service.js';
-import { greenBudgetDecision, unresolvedGreenRequests } from '../domain/contract-budget.js';
+import { greenBudgetDecision, pendingGreenRecords, UnresolvedGreen, unresolvedGreenRequests } from '../domain/contract-budget.js';
 import {
   canonicalDigest,
   certifiesAssessmentCategory,
@@ -27,12 +27,13 @@ import {
   type PlanBody,
   type PolicyBody,
   type Ref,
+  type RunAssessment,
   type RunRequest,
   type RunRecord,
   type Versioned,
 } from '../domain/execution-contract.js';
 import { approvedRepoBindings, commandSelectionFiles, greenSelectionIssue, greenSelectionMode, resolveContract } from '../domain/contract-policy.js';
-import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, reviewOutputRestricted, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
 import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
@@ -44,7 +45,9 @@ import {
   type ContractProductionInput,
 } from './contract-production.js';
 import { ContractPublicationService, verifyCompletedW3Publication } from './contract-publication.js';
+import { queueCardRevisionAnswer } from './card-revision-approval.js';
 import { notifyRevisionApprovalOwner } from './revision-notice.js';
+import { verificationFailureDiagnostic } from './verification-diagnostic.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kanban: KanbanProvider; }
@@ -333,7 +336,7 @@ export class KanbanProvider extends Service {
       ...(role === 'd' ? {
         verifyDItems: input => this.verifyDItems(input),
       } : {}),
-      onRevisionRequested: input => this.notifyRevisionApprovalOwner(input),
+      onRevisionRequested: input => queueCardRevisionAnswer(this.service, input.taskId, input.candidateId),
       readRunOutput: async ({ runId, stream, ref, caller }) => {
         const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
         if (!artifacts?.readOutput) throw new Error('run output reader unavailable');
@@ -343,8 +346,11 @@ export class KanbanProvider extends Service {
         const run = state.contracts?.runs.get(runId);
         if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.chainId !== run?.chainId
           || run.taskId !== task.parents[0]) throw new Error('run is not bound to this DT review');
-        if (state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
-          ?.body.items.find(item => item.id === run.itemId)?.verificationType === 'test') {
+        const active = state.contracts?.active.get(task.chainId);
+        if (!active?.planRef || !selectCurrentReviewEvidence(state, task.chainId, run.taskId, active.policyRef, active.planRef)
+          ?.runs.some(current => current.id === run.id)) throw new Error('review evidence changed');
+        if (reviewOutputRestricted(state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
+          ?.body.items.find(item => item.id === run.itemId))) {
           throw new Error('run output is not bound to an explicitly approved command item');
         }
         return artifacts.readOutput(runId, stream, ref);
@@ -377,7 +383,6 @@ export class KanbanProvider extends Service {
     const automatedItemIds = resolved.value.plan.body.items
       .filter(item => item.method === 'automated')
       .map(item => item.id);
-    const remainingItemIds = automatedItemIds.filter(itemId => !input.itemIds.includes(itemId));
     const anchor = primaryRepo
       ? deliveryAnchorForRepo(state.runtime, input.task.id, canonicalizeAuthorizationPath(primaryRepo.repoDir),
         value => canonicalizeAuthorizationPath(value) === canonicalizeAuthorizationPath(primaryRepo.repoDir))
@@ -385,7 +390,7 @@ export class KanbanProvider extends Service {
     if (!anchor?.worktreeDir || !anchor.branch) {
       return { ok: false, kind: 'needs-evidence', code: 'delivery-anchor-unavailable', evidenceRefs: [], nextAction: 'Restore the current D delivery anchor before requesting verification' };
     }
-    await this.closeInterruptedGreenRuns(input.task, input.sessionId, anchor.worktreeDir);
+    const recovered = await this.closeInterruptedGreenRuns(input.task, input.sessionId, anchor.worktreeDir, input.itemIds);
     const context: GateV2HookContext = {
       protocol: 2,
       taskId: input.task.id,
@@ -401,13 +406,14 @@ export class KanbanProvider extends Service {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(context.commitHash)) {
       return { ok: false, kind: 'needs-evidence', code: 'delivery-commit-unavailable', evidenceRefs: [], nextAction: 'Restore the current D delivery commit before requesting verification' };
     }
-    const prepared = await this.prepareGreenBatch(input.task, context, undefined, input.itemIds);
+    const prepared = await this.prepareGreenBatch(input.task, context, undefined, input.itemIds, recovered);
     if ('outcome' in prepared) return prepared.outcome as unknown as import('@deepseek-ai/dsh-util-values').JsonValue;
     if ('docs' in prepared) return { ok: true, items: input.itemIds.map(itemId => ({ itemId, status: 'satisfied', evidence: 'docs-only' })) };
     const items: import('@deepseek-ai/dsh-util-values').JsonValue[] = [];
+    const successful = new Set<string>();
     for (const entry of prepared.batch) {
-      let run = 'run' in entry ? entry.run : null;
-      if (!run && 'request' in entry) {
+      let run = entry.run;
+      if ('request' in entry) {
         const execution = await this.contractExecutionForTool({
           taskId: input.task.id, sessionId: input.sessionId,
           agentCwd: entry.delivery.worktreeDir, action: 'd-gate',
@@ -426,24 +432,81 @@ export class KanbanProvider extends Service {
           await execution.dispose();
         }
       }
+      if (!run) continue;
       const latest = readBoardSnapshot(this.service).contracts;
-      const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run!.id);
-      const satisfied = !!assessment && certifiesAssessmentCategory(entry.item.verificationType, assessment.category);
+      const runId = run.id;
+      const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === runId);
+      const satisfied = assessment?.producer === 'system-adapter' && assessment.authorSessionId === run.sessionId
+        && run.taskId === input.task.id && run.chainId === input.task.chainId && run.origin === 'd-gate'
+        && run.itemId === entry.item.id && canonicalDigest(run.obligationIds) === canonicalDigest(entry.item.obligationIds)
+        && canonicalDigest(run.policyRef) === canonicalDigest(active.policyRef)
+        && canonicalDigest(run.planRef) === canonicalDigest(active.planRef)
+        && matchesGateDelivery(run, entry.delivery)
+        && canonicalDigest(run.before) === canonicalDigest(run.after)
+        && certifiesAssessmentCategory(entry.item.verificationType, assessment.category);
+      const assertionFailure = assessment?.producer === 'system-adapter' && assessment.category === 'true-test-failure'
+        && run?.origin === 'd-gate' && run.taskId === input.task.id && run.chainId === input.task.chainId;
+      const diagnostic = assertionFailure
+        ? await verificationFailureDiagnostic(run, this.runtimeContractArtifacts ?? this.contractArtifacts)
+        : null;
+      if (satisfied) successful.add(entry.item.id);
       items.push({
         itemId: entry.item.id,
         status: satisfied ? 'satisfied' : 'pending',
-        requestId: run!.requestId,
-        runId: run!.id,
+        requestId: run.requestId,
+        runId,
         assessment: assessment?.category ?? 'unknown',
+        caseCount: assessment?.caseCount ?? null,
+        observedFiles: assessment?.observedFiles?.slice() ?? null,
+        ...(diagnostic ? {
+          diagnostic,
+          nextAction: (diagnostic.suites.length
+            ? 'Inspect the listed tests in the bound project. Fix relevant failures and reverify. '
+            : 'No suite locations are available in the bound output. Use the approved project test scope to reproduce the failure or report the run ID for evidence recovery. ')
+            + 'Baseline comparison is unavailable for this result. If failures appear unrelated, compare under the approved baseline conditions or report the missing evidence.',
+        } : !satisfied ? {
+          nextAction: assessment?.category === 'stale'
+            ? 'Stabilize the approved inputs, then rerun this item.'
+            : assessment?.category === 'zero-tests'
+              ? 'Check the approved test selection against the project and reverify after restoring coverage.'
+              : assessment?.category === 'unknown'
+                ? assessment.explanation
+                : 'The system could not certify this run. Report the run ID and assessment for verification recovery before retrying.',
+        } : {}),
       });
     }
-    const incomplete = items.filter(value => value && typeof value === 'object' && !Array.isArray(value)
-      && value['status'] !== 'satisfied') as import('@deepseek-ai/dsh-util-values').JsonValue[];
-    if (incomplete.length > 0 || remainingItemIds.length > 0) {
-      const paths = [
-        ...incomplete.map(value => `plan.items.${String((value as Record<string, unknown>)['itemId'])}`),
-        ...remainingItemIds.map(itemId => `plan.items.${itemId}`),
-      ];
+    const currentState = readBoardSnapshot(this.service);
+    const current = currentState.contracts?.active.get(input.task.chainId);
+    if (!current || canonicalDigest(current.planRef) !== canonicalDigest(active.planRef)
+      || canonicalDigest(current.policyRef) !== canonicalDigest(active.policyRef)) {
+      return { ok: false, kind: 'correctable', code: 'active-contract-changed', completeEligible: false,
+        items, nextAction: 'Refresh the current contract and verify only the applicable items.' };
+    }
+    const missing = new Set(automatedItemIds.filter(itemId => !successful.has(itemId)));
+    const latest = latestGreenEvidence(currentState.contracts!, input.task, active.policyRef, active.planRef);
+    const pending = new Set(pendingGreenRecords(currentState.contracts!, input.task).map(record => record.request.request.itemId));
+    const unrequestedEvidence = resolved.value.plan.body.items.filter(item => missing.has(item.id)
+      && !pending.has(item.id) && !input.itemIds.includes(item.id) && latest.has(item.id));
+    if (unrequestedEvidence.length > 0) {
+      const deliveries = await gateDeliveries(currentState, input.task, resolved.value.policy.body, undefined, context);
+      if (deliveries) {
+        for (const item of unrequestedEvidence) {
+          const evidence = latest.get(item.id)!;
+          const source = currentState.contracts!.pendingRuns.get(evidence.run.requestId)?.request.request.methodSourceRef;
+          const run = await this.reusableGreenRun(evidence, item, deliveries[item.repoIndex ?? 0]!, source, null);
+          if (run) missing.delete(item.id);
+        }
+      }
+    }
+    const remainingItemIds = automatedItemIds.filter(itemId => missing.has(itemId) || pending.has(itemId));
+    const missingItemIds = remainingItemIds.filter(itemId => !pending.has(itemId));
+    const deliveryNextAction = [
+      missingItemIds.length ? `Missing current GREEN evidence: ${missingItemIds.join(', ')}. Verify only those items after resolving any listed cause.` : '',
+      pending.size ? `Wait for or reconcile pending GREEN runs: ${[...pending].join(', ')}. Do not repeat an unresolved execution.` : '',
+    ].filter(Boolean).join(' ');
+    const unresolved = input.itemIds.filter(itemId => !successful.has(itemId));
+    if (unresolved.length > 0) {
+      const paths = unresolved.map(itemId => `plan.items.${itemId}`);
       const evidenceRefs = items.flatMap(value => {
         const runId = value && typeof value === 'object' ? (value as Record<string, unknown>)['runId'] : undefined;
         return typeof runId === 'string' ? [`run:${runId}`] : [];
@@ -457,34 +520,37 @@ export class KanbanProvider extends Service {
         items,
         remainingItemIds,
         completeEligible: false,
-        nextAction: remainingItemIds.length > 0
-          ? `Verify all remaining automated items before completion: ${remainingItemIds.join(', ')}`
-          : 'Fix true-test-failure items, then call kanban_verify again only for failed or unknown items; call kanban_complete only after every automated item is satisfied',
+        nextAction: [
+          `Unresolved in this request: ${paths.join(', ')}. Follow the item's nextAction or reason.nextAction.`,
+          deliveryNextAction,
+        ].filter(Boolean).join(' '),
       } as unknown as import('@deepseek-ai/dsh-util-values').JsonValue;
     }
-    return { ok: true, items, remainingItemIds: [], completeEligible: true, nextAction: 'All automated items are satisfied. Attach returned runId values as greenRunRef and call kanban_complete.' };
+    return { ok: true, items, remainingItemIds, completeEligible: remainingItemIds.length === 0 && pending.size === 0,
+      ...(deliveryNextAction ? {} : { delivery: { taskId: input.task.id, worktree_dir: context.worktreeDir,
+        branch: context.branch, commit_hash: context.commitHash, greenRunRefsBoundOnCompletion: true } }),
+      nextAction: deliveryNextAction
+        ? `Requested items passed. ${deliveryNextAction}`
+        : 'Requested items passed. All automated items have GREEN evidence. Call kanban_complete for the formal delivery checks. Use the current delivery facts and descriptor. GREEN references bind automatically. Do not search plugin sources or private logs.' };
   }
 
   /**
-   * Close pending GREEN requests whose host execution was interrupted and
-   * whose result observation is no longer reachable. The closed run is
-   * recorded as unknown and never certifies anything; the caller still has to
-   * produce fresh evidence through a new controlled verification run.
+   * Settle selected GREEN requests and any unresolved requests from a superseded
+   * contract. Keep their original identity, evidence and budget window.
    */
-  private async closeInterruptedGreenRuns(task: Task, sessionId: string, agentCwd: string): Promise<void> {
+  private async closeInterruptedGreenRuns(task: Task, sessionId: string, agentCwd: string, itemIds: readonly string[]): Promise<ReadonlySet<string>> {
     const state = readBoardSnapshot(this.service);
     const contracts = state.contracts;
-    if (!contracts) return;
-    const settled = new Set([...contracts.assessments.values()]
-      .filter(assessment => assessment.producer === 'system-adapter')
-      .map(assessment => contracts.runs.get(assessment.runId)?.requestId)
-      .filter((value): value is string => typeof value === 'string'));
-    const targets = [...contracts.pendingRuns.values()].filter(pending =>
-      pending.request.request.origin === 'd-gate'
-      && pending.request.request.taskId === task.id
-      && pending.request.request.chainId === task.chainId
-      && !settled.has(pending.request.request.requestId));
+    const recorded = new Set<string>();
+    if (!contracts) return recorded;
+    const active = contracts.active.get(task.chainId);
+    const targets = pendingGreenRecords(contracts, task).filter(({ request: { request } }) =>
+      itemIds.includes(request.itemId)
+      || (active && (canonicalDigest(active.planRef) !== canonicalDigest(request.expectedPlanRef)
+        || canonicalDigest(active.policyRef) !== canonicalDigest(request.expectedPolicyRef))));
     for (const pending of targets) {
+      const requestId = pending.request.request.requestId;
+      if ([...contracts.runs.values()].some(run => run.requestId === requestId)) recorded.add(requestId);
       const execution = await this.contractExecutionForTool({
         taskId: task.id, sessionId, agentCwd, action: 'd-gate',
       });
@@ -496,6 +562,7 @@ export class KanbanProvider extends Service {
         await execution.dispose();
       }
     }
+    return recorded;
   }
 
   private async prepareGreenBatch(
@@ -503,6 +570,7 @@ export class KanbanProvider extends Service {
     context: GateV2HookContext,
     handoff?: Handoff,
     requestedItemIds?: readonly string[],
+    recoveredRequests?: ReadonlySet<string>,
   ): Promise<GateV2HookResult | { batch: PreparedGreen[] } | {
     docs: true; policy: Versioned<PolicyBody>; plan: Versioned<PlanBody>; deliveries: GateDelivery[];
   }> {
@@ -524,7 +592,9 @@ export class KanbanProvider extends Service {
         nextAction: 'Refresh the current contract and resubmit the completion request',
       } };
     }
-    const unresolved = unresolvedGreenRequests(contracts!, task);
+    const pending = requestedItemIds ? pendingGreenRecords(contracts!, task)
+      .filter(record => requestedItemIds.includes(record.request.request.itemId)) : null;
+    const unresolved = pending ? (pending.length ? new UnresolvedGreen(pending) : null) : unresolvedGreenRequests(contracts!, task);
     if (unresolved) return { run: null, outcome: { ok: false, kind: 'correctable', ...unresolved } };
     const deliveries = await gateDeliveries(state, task, resolved.value.policy.body, handoff, context);
     if (!deliveries) {
@@ -534,7 +604,9 @@ export class KanbanProvider extends Service {
       } };
     }
     const items = resolved.value.plan.body.items;
-    const issue = greenSelectionIssue(items, resolved.value.policy.body);
+    const issue = requestedItemIds
+      ? requestedItemIds.map(itemId => greenSelectionIssue(items, resolved.value.policy.body, itemId)).find(Boolean)
+      : greenSelectionIssue(items, resolved.value.policy.body);
     if (issue) return { run: null, outcome: {
       ok: false, kind: 'correctable', code: issue.code, paths: [`${issue.id}.${issue.field}`],
       evidenceRefs: [], nextAction: issue.nextAction,
@@ -569,29 +641,23 @@ export class KanbanProvider extends Service {
       const delivery = deliveries[item.repoIndex ?? 0]!;
       const verifyStarted = performance.now();
       const evidence = latestByItem.get(item.id);
-      const prior = evidence?.run;
-      const assessment = evidence?.assessment;
-      const persistedMethodSource = prior
-        ? contracts!.pendingRuns.get(prior.requestId)?.request.request.methodSourceRef
-        : undefined;
+      const source = evidence ? contracts!.pendingRuns.get(evidence.run.requestId)?.request.request.methodSourceRef : undefined;
       const expectedMethodSource = methodSourcesByItem.get(item.id) ?? null;
-      const methodSourceMatches = persistedMethodSource === undefined
-        ? true
-        : (persistedMethodSource ?? null) === expectedMethodSource;
-      const verified = prior && !evidence.stale && matchesGateDelivery(prior, delivery)
-        && methodSourceMatches
-        && canonicalDigest(prior.before) === canonicalDigest(prior.after)
-        && canonicalDigest(prior.obligationIds) === canonicalDigest(item.obligationIds)
-        && assessment?.producer === 'system-adapter' && assessment.authorSessionId === prior.sessionId
-        && certifiesAssessmentCategory(item.verificationType, assessment.category)
-        && await this.verifyCompletionContractInputs(prior);
+      const prior = await this.reusableGreenRun(evidence, item, delivery, source, expectedMethodSource);
       if (process.env['DSH_SWARM_TRACE_REUSE'] === '1') {
         console.debug('[dsh-swarm] GREEN', { item: item.id, repoIndex: item.repoIndex ?? 0,
-          decision: verified ? 'verified-reuse' : prior ? 'inputs-unverified' : 'no-current-certified-run',
+          decision: prior ? 'verified-reuse' : evidence ? 'inputs-unverified' : 'no-current-certified-run',
           verifyMs: performance.now() - verifyStarted });
       }
-      if (verified) {
+      if (prior) {
         batch.push({ item, delivery, run: prior });
+        continue;
+      }
+      if (evidence && recoveredRequests?.has(evidence.run.requestId)
+        && evidence.assessment && !certifiesAssessmentCategory(item.verificationType, evidence.assessment.category)) {
+        // Return the newly recovered result on this call. A failed or unknown
+        // assessment is a reason to act on the report before another run.
+        batch.push({ item, delivery, run: evidence.run });
         continue;
       }
       for (const obligationId of item.obligationIds) {
@@ -649,12 +715,33 @@ export class KanbanProvider extends Service {
     return { batch };
   }
 
+  private async reusableGreenRun(
+    evidence: { run: RunRecord; assessment?: RunAssessment; stale: boolean } | undefined,
+    item: PlanBody['items'][number], delivery: GateDelivery, source: string | undefined, expectedMethodSource: string | null,
+  ): Promise<RunRecord | null> {
+    if (!evidence || evidence.stale) return null;
+    const { run, assessment } = evidence;
+    if (!matchesGateDelivery(run, delivery) || (source !== undefined && source !== expectedMethodSource)
+      || canonicalDigest(run.before) !== canonicalDigest(run.after)
+      || canonicalDigest(run.obligationIds) !== canonicalDigest(item.obligationIds)
+      || assessment?.producer !== 'system-adapter' || assessment.authorSessionId !== run.sessionId
+      || !certifiesAssessmentCategory(item.verificationType, assessment.category)
+      || !await this.verifyCompletionContractInputs(run)) return null;
+    return run;
+  }
+
   private async evaluateGateV2(
     task: Task,
     context: GateV2HookContext,
     handoff?: Handoff,
     allowExecution = true,
   ): Promise<GateV2HookResult> {
+    const contracts = readBoardSnapshot(this.service).contracts;
+    const plan = contracts?.plans.get(`${context.planRef.id}:${context.planRef.revision}`);
+    if (plan?.body.items.every(item => item.method === 'docs-only')) {
+      // A revised docs-only plan has no valid kanban_verify item to settle the old work.
+      await this.closeInterruptedGreenRuns(task, context.sessionId, context.worktreeDir, []);
+    }
     const prepared = await this.prepareGreenBatch(task, context, handoff);
     if ('outcome' in prepared) return prepared;
     if ('docs' in prepared) return this.evaluateDocsOnlyGate(task, context, prepared.policy, prepared.plan, prepared.deliveries);
@@ -705,13 +792,11 @@ export class KanbanProvider extends Service {
         } };
       }
       if (assessment.category === 'true-test-failure') {
-        const admissions = await this.service.recordContractFailures(run.id, assessment.id, run.obligationIds);
+        const admissions = await this.service.recordContractFailures(run.id, assessment.id, assessment.failureObligationIds);
         const failures = admissions.map(admitted => ({
           obligationId: admitted.entry.obligationId, count: admitted.count, limit: admitted.limit,
         }));
-        return { run, outcome: { kind: 'true-failure', runId: run.id, failures: run.obligationIds.map(obligationId => ({
-          ...failures.find(value => value.obligationId === obligationId)!,
-        })) } };
+        return { run, outcome: { kind: 'true-failure', runId: run.id, failures } };
       }
       if (assessment.category === 'stale' || assessment.category === 'infrastructure'
         || assessment.category === 'zero-tests' || assessment.category === 'unknown') {

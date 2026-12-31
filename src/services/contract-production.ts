@@ -18,6 +18,7 @@ import { canonicalDigest } from '../domain/execution-contract.js';
 import { approvedRepoBindings, canonicalExecutionSourceRefs, repositorySnapshotFiles, resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { parseProjectMethodSourceRef } from '../domain/project-method.js';
+import { hostSessionId } from '../domain/session-rotation.js';
 import { deliveryAnchorForRepo, runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import { readBoardSnapshot, type KanbanService } from '../domain/kanban-service.js';
@@ -228,7 +229,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     } as ContractProductionExecution;
   }
   const { task, chain } = binding;
-  if (input.sessionId !== (task.sessionId ?? `kbn-${task.id}`)) {
+  if (hostSessionId(input.sessionId) !== hostSessionId(task.sessionId ?? `kbn-${task.id}`)) {
     return {
       async run() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
       async verifyCurrentInputs() { return false; },
@@ -448,9 +449,16 @@ export async function createContractProductionExecution(deps: ContractProduction
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
       const current = readBoardSnapshot(deps.service);
       const active = current.contracts?.active.get(guard.chainId);
-      if (!active
+      const pending = current.contracts?.pendingRuns.get(guard.requestId)?.request.request;
+      const settlement = guard.runtimeIdentity && pending?.origin === 'd-gate'
+        && pending.taskId === guard.taskId && pending.chainId === guard.chainId
+        && canonicalDigest(pending.expectedPolicyRef) === canonicalDigest(guard.policyRef)
+        && canonicalDigest(pending.expectedPlanRef) === canonicalDigest(guard.planRef)
+        && (event.type === 'contract/run-assessed' || event.type === 'contract/run-reconciled'
+          || (event.type === 'contract/run-checkpoint' && event.pending.state === 'interrupted'));
+      if (!settlement && (!active
         || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
-        || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
+        || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef))) return false;
       if (guard.runtimeIdentity) {
         if (guard.runtimeIdentity.target.kind !== 'task' || guard.runtimeIdentity.target.chainId !== guard.chainId
           || guard.runtimeIdentity.target.taskId !== guard.taskId) return false;

@@ -41,6 +41,11 @@ export type UserQuestionsLike = {
             header: string;
             question: string;
             detail?: string;
+            intent?: {
+                kind: 'approval';
+                approve: string;
+                reject: string;
+            };
             options?: Array<{
                 label: string;
                 description?: string;
@@ -207,6 +212,8 @@ export declare function diffPlanningPolicies(base: PolicyBody | undefined, candi
 export declare function diffPlanningChecklistSupplements(base: PlanningChecklist | undefined, candidate: PlanningChecklist): PlanningChecklistSupplementEntry[];
 export declare function formatApprovedRepoBlock(policy: PolicyBody, checklist: PlanningChecklist | undefined): string[];
 export declare function formatPlanningPolicyApprovalCard(policy: PolicyBody, request: PlanningPolicyApprovalRequest, candidateDigest: string, impact: PlanningApprovalImpact): string;
+/** Races stores that have no signal parameter; an abandoned write can leave only an inert receipt artifact. */
+export declare function awaitUntilAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T>;
 /** Creates a planning receipt only after the injected question service returns the exact affirmative answer.
  * The approval ref is an opaque serialization of the injected store's ArtifactRef; no filesystem layout is assumed. */
 export declare function requestPlanningPolicyApproval(request: PlanningPolicyApprovalRequest): Promise<PlanningPolicyApprovalResult>;

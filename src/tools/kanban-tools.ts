@@ -1,6 +1,6 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
-import { CompletionRejected, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
+import { CompletionRejected, recoverablePublication, publicationAction, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
 import { publicationInputErrors, recentRejections } from '../domain/role-contract.js';
 import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -16,6 +16,7 @@ import type { BoardState, TaskMode, Role, Task } from '../domain/types.js';
 import { roleForTask, resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { runtimeTargetKey, type PhaseCardAdmission, type RuntimePhase } from '../domain/runtime-execution.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
+import { hostSessionId } from '../domain/session-rotation.js';
 import { noteToolFailure } from './tool-failure-context.js';
 export type { ToolCaller } from './tool-caller.js';
 
@@ -58,8 +59,9 @@ async function phaseAdmissionFor(
   if (typeof exec?.callId !== 'string' || !exec.callId.trim()) {
     throw new Error('permission denied: the current host tool call identity is unavailable; a V2 stage card needs a real callId');
   }
-  const sessionId = (exec.agent as { session?: { header?: { id?: unknown } } } | undefined)?.session?.header?.id;
-  if (typeof sessionId !== 'string' || !sessionId.trim()) {
+  const rawSessionId = (exec.agent as { session?: { header?: { id?: unknown } } } | undefined)?.session?.header?.id;
+  const sessionId = hostSessionId(typeof rawSessionId === 'string' ? rawSessionId : '');
+  if (!sessionId) {
     throw new Error('permission denied: the host execution session identity is unavailable');
   }
   const callId = exec.callId;
@@ -271,6 +273,10 @@ class PreflightRejected extends Error {
 
 function completionRecovery(state: BoardState, task: Task | undefined, reason: string, fact?: { code: string; nextAction: string }, preflight?: CompletionPreflightResult) {
   const recovery = recoveryFor('kanban_complete', task, reason, fact);
+  if (task?.status === 'running' && task.assignee === 'w' && recovery.code === 'outcome-unknown'
+    && recoverablePublication(state, task.id)) {
+    return { ...recovery, nextAction: publicationAction(state, task), retryWhen: '原页可读且来源仍然有效' };
+  }
   if (task?.status === 'running' && task.assignee === 'w' && state.contracts?.publications.has(task.id)) {
     return { ...recovery, nextAction: '已发布，核对来源及回执，修复交付错误后省略 content 继续完成。', doNot: '不重复发布，不覆盖正文。' };
   }
@@ -515,6 +521,23 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           await publish(args.taskId, args.content);
           exec?.signal?.throwIfAborted();
         }
+        const reconcile = (role === 'w2' || role === 'w3') && verifyPublished && args.content === undefined
+          && caller.actor === 'w' && caller.boundTaskId === args.taskId && exec?.agent
+          && recoverablePublication(readBoardSnapshot(service), args.taskId)?.phase === role;
+        let verified = false;
+        if (reconcile && verifyPublished && exec) {
+          const preview = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
+            boundTaskId: args.taskId, recordRejection: false,
+          });
+          if (preview.errors.length && preview.errors.every(issue => issue.path === 'contract.publication' && issue.actual === 'missing')) {
+            if (args.dryRun === true) return { ...preview, ok: true, errors: [], readiness: 'requires-execution',
+              pendingChecks: ['publish-or-reconcile', ...(preview.pendingChecks ?? [])] } as unknown as JsonValue;
+            exec.signal?.throwIfAborted();
+            await verifyPublished(args.taskId);
+            verified = true;
+            exec.signal?.throwIfAborted();
+          }
+        }
         if (args.dryRun === true) {
           const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
             ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
@@ -552,7 +575,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           throw new PreflightRejected('completion preflight failed: ' + detail.slice(0, 6000)
             + (detail.length > 6000 ? ' | … ' + preflight.errors.length + ' errors total; read kanban_completion_descriptor' : ''), preflight);
         }
-        if (verifyPublished && args.content === undefined) {
+        if (verifyPublished && args.content === undefined && !verified) {
           if (!exec?.agent || caller.actor !== 'w' || caller.boundTaskId !== args.taskId) throw new Error('permission denied: publication verification');
           await verifyPublished(args.taskId);
           exec.signal?.throwIfAborted();

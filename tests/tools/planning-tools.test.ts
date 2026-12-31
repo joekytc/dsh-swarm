@@ -145,6 +145,37 @@ it('updates a legacy checklist ref without an .md suffix in place', async () => 
   expect(pages.get(legacyRef)).toContain('u2');
 });
 
+it('freezes a semantic draft’s acceptance scope and separate user-required gate for approval', async () => {
+  const { wiki } = makeMemoryWiki();
+  const save = buildPlanningTools(deps({
+    wiki, v2AdmissionMode: () => 'acceptance',
+    tddPlanPreflight: async () => successfulPreflight(),
+  })).find(tool => tool.name === 'planning_checklist_save')!;
+  const result = await (save.execute as Function)({ requirementName: 'Scoped draft', draft: {
+    problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['Refund status'], testing: 'Refund test and mandatory full gate',
+    existingRunner: { runner: 'vitest', command: ['pnpm', 'test'], source: 'package.json#scripts.test',
+      testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#scripts.test'] },
+    verificationScopes: [
+      { acceptanceIndex: 0, scope: { kind: 'files', repoIndex: 0, cwd: '.', files: ['tests/refund.test.ts'] } },
+      { acceptanceIndex: 0, scope: { kind: 'repository', repoIndex: 0, cwd: '.' },
+        requiredCheck: { runner: 'vitest', source: 'package.json', argv: ['vitest', 'run'] } },
+    ],
+    sources: [{ type: '其他', url: '', note: 'User decision' }], prdCollection: [],
+    clarifications: [{ q: 'Full check?', a: 'Required' }], targetBranch: 'feature/contracts',
+  } }, planningExec);
+  expect(result).toMatchObject({ ok: true });
+  const rendered = String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] ?? '');
+  const checklist = extractChecklistJson(rendered);
+  expect(checklist?.policyCandidate).toMatchObject({
+    runnerConstraintKinds: ['project-recommendation', 'user-requirement'],
+    verificationRequirements: [
+      { targetId: 'story-1', scope: { kind: 'files', files: ['tests/refund.test.ts'] } },
+      { targetId: 'story-1', scope: { kind: 'repository', constraintIndex: 1 } },
+    ],
+  });
+  expect(checklist?.executionContract).toBeUndefined();
+});
+
 it('semantic draft uses research-derived target repositories instead of alphabetical fallback', async () => {
   const { wiki } = makeMemoryWiki();
   const base = mkdtempSync(join(tmpdir(), 'planning-multi-repo-'));

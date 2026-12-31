@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import { hostSessionId } from '../domain/session-rotation.js';
 
 export interface RevisionApprovalNotice {
   chainId: string;
@@ -53,13 +54,18 @@ export function notifyRevisionApprovalOwner(
   ownerSessionId: string,
   notice: RevisionApprovalNotice,
 ): boolean {
-  if (!ownerSessionId.trim() || !agents || typeof agents.get !== 'function') return false;
+  const expected = hostSessionId(ownerSessionId);
+  if (!expected || !agents || typeof agents.get !== 'function') return false;
   let agent: unknown;
-  try { agent = agents.get(ownerSessionId); }
-  catch { return false; }
+  for (const id of [...new Set([ownerSessionId.trim(), expected, `dsh:${expected}`])]) {
+    try { agent = agents.get(id); }
+    catch { return false; }
+    if (agent) break;
+  }
   if (!agent || typeof agent !== 'object') return false;
   const value = agent as Pick<Agent, 'id' | 'session' | 'followup'>;
-  if (value.id !== ownerSessionId || value.session?.header.id !== ownerSessionId || typeof value.followup !== 'function') return false;
+  if (hostSessionId(value.id) !== expected || hostSessionId(value.session?.header.id) !== expected
+    || typeof value.followup !== 'function') return false;
   try {
     value.followup(revisionApprovalNoticeMessage(notice));
     return true;

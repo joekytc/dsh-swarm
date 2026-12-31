@@ -21,10 +21,11 @@
  * Run: node tests/e2e/v2-chain-smoke-multi.mjs (multi-repository, container workspace)
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import { Config } from '../../lib/config.js';
 import { FileEventStore } from '../../lib/domain/event-store.js';
@@ -37,6 +38,8 @@ import { bootstrapDeliveryWorktrees, planWorktreeMoves } from '../../lib/service
 import { prepareDeliveryWorktree } from '../../lib/services/delivery-worktree.js';
 import { KanbanProvider } from '../../lib/services/kanban-provider.js';
 import { buildContractTools } from '../../lib/tools/contract-tools.js';
+import { bindRuntimeIdentity } from '../../lib/services/runtime-identity-binding.js';
+import { resolveRoleContractView } from '../../lib/dispatcher/contract-view.js';
 
 import { buildCompletedRoleSessionGuard } from '../../lib/roles/toolsets.js';
 import { mergeDAfterReview, runMergeGate } from '../../lib/dispatcher/merge-gate.js';
@@ -67,6 +70,16 @@ function createRepo(root, directory = 'repo') {
   writeFileSync(join(repo, 'package.json'), JSON.stringify({
     scripts: { test: 'node -e "process.exit(0)"' },
   }, null, 2));
+  if (scoped && directory === 'repo-a') {
+    writeFileSync(join(repo, 'tests', 'a.test.ts'), "import { test, expect } from 'vitest'; test('refund', () => expect(1).toBe(1));\n");
+    mkdirSync(join(repo, 'extra', 'tests'), { recursive: true });
+    writeFileSync(join(repo, 'extra', 'tests', 'a.test.ts'), "import { test, expect } from 'vitest'; test('billing', () => expect(1).toBe(2));\n");
+  }
+  if (scoped && directory === 'repo-b') {
+    writeFileSync(join(repo, 'go.mod'), 'module example.com/scoped-smoke\n\ngo 1.20\n');
+    mkdirSync(join(repo, 'internal', 'refund'), { recursive: true });
+    writeFileSync(join(repo, 'internal', 'refund', 'refund_test.go'), 'package refund\nimport "testing"\nfunc TestRefund(t *testing.T) {}\n');
+  }
   git(repo, 'add', '.');
   git(repo, 'commit', '-m', 'baseline');
   git(repo, 'remote', 'add', 'origin', origin);
@@ -83,8 +96,15 @@ function approvedPolicyFor(repo, baselineSha, chainWorkspaceDir, repoB, addition
       baseBranch: isolated ? 'release/b' : 'deliver/b', targetBranch: 'deliver/b', mergeTarget: null,
       ...(isolated ? { executionDir: secondaryDir } : {}) }],
     targets: [{ id: 'target-a', text: 'Preserve behavior', mandatory: true }],
-    runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
-    verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null }],
+    runnerConstraints: fullGate ? ['runner=vitest; source=package.json; command=["vitest","run"]'] : [],
+    ...(fullGate ? { runnerConstraintKinds: ['user-requirement'] } : {}),
+    dependencyGrants: [], environmentEffects: [],
+    verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null,
+      ...(scoped ? { scope: { kind: 'files', repoIndex: 0, cwd: '.', files: ['tests/a.test.ts'] } } : {}) },
+      ...(scoped ? [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null,
+        scope: { kind: 'go-packages', repoIndex: 1, cwd: '.', packages: ['./internal/refund'] } }] : []),
+      ...(fullGate ? [{ targetId: 'target-a', layer: 'repository', method: 'automated', gapId: null,
+        scope: { kind: 'repository', repoIndex: 0, cwd: '.', constraintIndex: 0 } }] : [])],
     exactFiles: ['tests/a.test.ts'], gaps: [], featurePushRequired: false,
   };
   const policyRef = { id: 'policy-smoke', revision: 1, digest: canonicalDigest(policyBody) };
@@ -150,7 +170,15 @@ function planBodyFor(policyRef) {
     expectedAssertions: ['Preserves behavior'], evidenceRequirements: ['Complete report'], gapId: null,
   };
   const secondary = { ...item, id: 'item-b', obligationIds: ['obligation-b'], repoIndex: 1 };
-  return { policyRef, items: [secondary, item], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [] };
+  if (scoped) {
+    Object.assign(item, { runner: 'vitest', verificationType: 'test', argv: ['vitest', 'run', 'tests/a.test.ts'] });
+    Object.assign(secondary, { runner: 'go', verificationType: 'test', argv: ['go', 'test', '-json', './internal/refund'],
+      sourceRefs: ['go.mod'], selection: { kind: 'files', values: ['go.mod', 'internal/refund/refund_test.go'] } });
+  }
+  const whole = fullGate ? [{ ...item, id: 'item-full', obligationIds: ['obligation-full'], layer: 'repository', argv: ['vitest', 'run'] }] : [];
+  return { policyRef, items: [secondary, item, ...whole],
+    constraintEvidence: fullGate ? [{ constraintIndex: 0, sourceRefs: ['package.json'], explanation: 'Required repository check' }] : [],
+    artifactRefs: [], bootstrap: [], dependencies: [] };
 }
 
 function clearRisk(policyRef, planRef) {
@@ -218,6 +246,8 @@ const mode = 'container';
 const layout = process.env.DSH_SMOKE_LAYOUT ?? 'mixed';
 assert.ok(['mixed', 'checkout', 'isolated', 'move'].includes(layout));
 const noCode = process.env.DSH_SMOKE_NO_CODE === '1';
+const scoped = process.env.DSH_SMOKE_SCOPE === '1';
+const fullGate = scoped && process.env.DSH_SMOKE_FULL_GATE === '1';
 const checkout = layout === 'checkout';
 const isolated = layout === 'isolated' || layout === 'move';
 const secondaryDir = join(root, '.worktree', 'dev_demo', 'repo-b');
@@ -248,6 +278,16 @@ try {
   ctx.provide('shell', {
     resolve: request => request,
     execute: async spec => {
+      if (scoped) {
+        shellCalls++;
+        const result = spawnSync(spec.command, { cwd: spec.workdir, shell: true, encoding: 'utf8',
+          env: { ...process.env, ...spec.env }, timeout: spec.timeoutMs, maxBuffer: 1024 * 1024 });
+        return { kill: () => true, result: async () => ({
+          exitCode: result.status, signal: result.signal, timedOut: result.error?.code === 'ETIMEDOUT',
+          aborted: false, timeoutMs: spec.timeoutMs, infrastructureError: result.error?.message,
+          stdout: { text: result.stdout ?? '', truncated: false }, stderr: { text: result.stderr ?? '', truncated: false },
+        }) };
+      }
       const red = shellCalls++ < 2;
       return {
         kill: () => true,
@@ -395,6 +435,8 @@ try {
     id: dIdentity.sessionId,
     session: { header: { id: dIdentity.sessionId, agentPreset: 'kanban-d', cwd: worktree }, append() {} },
   };
+  bindRuntimeIdentity(dAgent, dIdentity);
+  if (scoped) symlinkSync(realpathSync(fileURLToPath(new URL('../../node_modules', import.meta.url))), join(root, 'node_modules'), 'dir');
   const lifecycleGuard = buildCompletedRoleSessionGuard(service);
   const probeWorktree = join(root, 'worktree-b-probe');
   const probeArgs = ['worktree', 'add', '--detach', probeWorktree, baselineB];
@@ -411,70 +453,138 @@ try {
     executionFor: input => provider.contractExecutionForTool(input),
     createRequestId: () => 'smoke-red-d-' + (++requestSeq),
   }).find(tool => tool.name === 'kanban_capture_tdd_red');
-  const red = await redTool.execute({
+  const red = scoped ? null : await redTool.execute({
     itemId: 'item-a', selectedFiles: ['tests/a.test.ts'],
     failureExplanation: 'The assertion fails before the implementation.',
   }, { agent: dAgent, signal: new AbortController().signal });
-  assert.equal(red.ok, true, 'RED capture must be recorded: ' + JSON.stringify(red));
+  if (red) assert.equal(red.ok, true, 'RED capture must be recorded: ' + JSON.stringify(red));
 
-  const redB = await redTool.execute({
+  const redB = scoped ? null : await redTool.execute({
     itemId: 'item-b', selectedFiles: ['tests/a.test.ts'],
     failureExplanation: 'The assertion fails before the implementation.',
   }, { agent: dAgent, signal: new AbortController().signal });
-  assert.equal(redB.ok, true, 'RED capture must be recorded: ' + JSON.stringify(redB));
+  if (redB) assert.equal(redB.ok, true, 'RED capture must be recorded: ' + JSON.stringify(redB));
 
   if (!noCode) writeFileSync(join(worktreeB, 'tests', 'a.test.ts'), 'expect(true).toBe(true);\n');
   git(worktreeB, 'add', 'tests/a.test.ts');
   git(worktreeB, 'commit', ...(noCode ? ['--allow-empty'] : []), '-m', 'deliver additional repository');
-  const commitB = git(worktreeB, 'rev-parse', 'HEAD').trim();
+  let commitB = git(worktreeB, 'rev-parse', 'HEAD').trim();
 
   // The accepted delivery is a commit, so the implementation lands and is
   // committed before the GREEN run: the gate records the run at exactly the
   // delivered HEAD, which is what a review later re-verifies.
-  if (!noCode) writeFileSync(join(worktree, 'tests', 'a.test.ts'), 'expect(true).toBe(true);\n');
+  if (!noCode) writeFileSync(join(worktree, 'tests', 'a.test.ts'), scoped
+    ? "import { test, expect } from 'vitest'; test('refund delivery', () => expect(2).toBe(2));\n" : 'expect(true).toBe(true);\n');
   git(worktree, 'add', 'tests/a.test.ts');
   git(worktree, 'commit', ...(noCode ? ['--allow-empty'] : []), '-m', 'deliver the approved change');
   const commitHash = git(worktree, 'rev-parse', 'HEAD').trim();
 
   const activeContract = service.snapshotSync().contracts.active.get(chain.id);
+  const secondaryFiles = scoped ? ['go.mod', 'internal/refund/refund_test.go'] : ['tests/a.test.ts'];
+  const verify = scoped ? buildContractTools({
+    kanban: service, getCaller: () => ({ actor: 'd', boundTaskId: d.id }),
+    verifyDItems: input => provider.verifyDItems(input),
+  }).find(tool => tool.name === 'kanban_verify') : null;
+  if (verify) {
+    const runItem = itemId => verify.execute({ itemIds: [itemId] }, { agent: dAgent });
+    const selected = join(worktree, 'tests', 'a.test.ts');
+    writeFileSync(selected, "import { test, expect } from 'vitest'; test('refund', () => expect(1).toBe(2));\n");
+    const failed = await runItem('item-a');
+    assert.equal(failed.ok, false, JSON.stringify(failed));
+    assert.equal(failed.items[0].assessment, 'true-test-failure', JSON.stringify(failed));
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-a').count, 1);
+    git(worktree, 'restore', 'tests/a.test.ts');
+    writeFileSync(selected, "import { test, expect } from 'vitest'; test.skip('refund', () => expect(1).toBe(1));\n");
+    const missing = await runItem('item-a');
+    assert.equal(missing.ok, false, JSON.stringify(missing));
+    assert.equal(missing.items[0].assessment, 'unknown', JSON.stringify(missing));
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-a').count, 1);
+    git(worktree, 'restore', 'tests/a.test.ts');
+    const extra = join(worktree, 'extra', 'tests', 'a.test.ts');
+    writeFileSync(extra, "throw new Error('suite load error');\n");
+    const loading = await runItem('item-a');
+    assert.equal(loading.items[0].assessment, 'unknown', JSON.stringify(loading));
+    git(worktree, 'restore', 'extra/tests/a.test.ts');
+    writeFileSync(selected, "import { test } from 'vitest'; test('refund', async () => { void Promise.reject(new Error('unhandled')); await new Promise(resolve => setTimeout(resolve, 25)); });\n");
+    const unhandled = await runItem('item-a');
+    assert.equal(unhandled.items[0].assessment, 'unknown', JSON.stringify(unhandled));
+    git(worktree, 'restore', 'tests/a.test.ts');
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-a').count, 1);
+    const goTest = join(worktreeB, 'internal', 'refund', 'refund_test.go');
+    writeFileSync(goTest, 'package refund\nimport "testing"\nfunc TestRefund(t *testing.T) { t.Skip("not executed") }\n');
+    git(worktreeB, 'add', 'internal/refund/refund_test.go');
+    git(worktreeB, 'commit', '-m', 'fixture: skip refund test');
+    const emptyGo = await runItem('item-b');
+    assert.equal(emptyGo.items[0].assessment, 'unknown', JSON.stringify(emptyGo));
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-b').count, 0);
+    git(worktreeB, 'revert', '--no-edit', 'HEAD');
+    commitB = git(worktreeB, 'rev-parse', 'HEAD').trim();
+  }
   const execution = await provider.contractExecutionForTool({
     taskId: d.id, sessionId: d.sessionId, agentCwd: worktree, action: 'd-gate',
   });
-  const green = await execution.run({
+  const green = verify ? await verify.execute({ itemIds: ['item-a'] }, { agent: dAgent }) : await execution.run({
     requestId: 'smoke-green-d', chainId: chain.id, taskId: d.id, itemId: 'item-a', origin: 'd-gate',
     expectedPolicyRef: activeContract.policyRef, expectedPlanRef: activePlanRef,
     selectedFiles: ['tests/a.test.ts'],
   });
-  const greenB = await execution.run({
+  if (verify) assert.equal(green.completeEligible, false, JSON.stringify(green));
+  const greenB = verify ? await verify.execute({ itemIds: ['item-b'] }, { agent: dAgent }) : await execution.run({
     requestId: 'smoke-green-b', chainId: chain.id, taskId: d.id, itemId: 'item-b', origin: 'd-gate',
     expectedPolicyRef: activeContract.policyRef, expectedPlanRef: activePlanRef,
-    selectedFiles: ['tests/a.test.ts'],
+    selectedFiles: secondaryFiles,
   });
   assert.equal(greenB.ok, true, 'Secondary GREEN must be recorded: ' + JSON.stringify(greenB));
-  assert.notEqual(commitHash, commitB);
-  assert.equal(greenB.value.after.headSha, commitB);
-  assert.equal(greenB.value.after.worktreeDir, worktreeB);
-  assert.equal(green.value.after.headSha, commitHash);
-  assert.equal(green.value.after.worktreeDir, worktree);
-  await execution.dispose();
   assert.equal(green.ok, true, 'GREEN run must be recorded: ' + JSON.stringify(green));
-  await service.completeTask(d.id, {
+  const runA = verify ? service.snapshotSync().contracts.runs.get(green.items[0].runId) : green.value;
+  const runB = verify ? service.snapshotSync().contracts.runs.get(greenB.items[0].runId) : greenB.value;
+  if (verify) {
+    assert.equal(greenB.completeEligible, !fullGate, JSON.stringify(greenB));
+    assert.equal(runA.process.exitCode, 1, 'the real Vitest runner also ran an out-of-scope assertion');
+    assert.equal(runB.process.exitCode, 0);
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-a').count, 1);
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-b').count, 0);
+    const ledger = [...service.snapshotSync().contracts.failureLedger.values()];
+    assert.deepEqual(ledger.map(entry => entry.obligationId), ['obligation-a']);
+    assert.notEqual(ledger[0].runId, runA.id);
+  }
+  assert.notEqual(commitHash, commitB);
+  assert.equal(runB.after.headSha, commitB);
+  assert.equal(runB.after.worktreeDir, worktreeB);
+  assert.equal(runA.after.headSha, commitHash);
+  assert.equal(runA.after.worktreeDir, worktree);
+  await execution.dispose();
+  const callsBeforeComplete = shellCalls;
+  const handoff = {
     summary: 'D delivered the story',
     metadata: {
       ...(noCode ? { changed_files: [], no_code_change: {
-        commit_hash: commitHash, scenario_refs: ['target-a'], verification_refs: [green.value.id, greenB.value.id],
+        commit_hash: commitHash, scenario_refs: ['target-a'], verification_refs: [runA.id, runB.id],
       } } : { changed_files: ['tests/a.test.ts'] }), commit_hash: commitHash,
       branch: git(worktree, 'branch', '--show-current').trim(), worktree_dir: worktree,
       additional_deliveries: [{
         repo: repoB, commit_hash: commitB, branch: 'deliver/b', worktree_dir: worktreeB,
         push: { status: 'not-required', evidenceRefs: [] },
       }],
-      tdd: { items: [{ itemId: 'item-b', selectedFiles: ['tests/a.test.ts'],
-        analysisEvidenceRefs: ['tests/a.test.ts'], redRunRef: redB.value.id }, { itemId: 'item-a', selectedFiles: ['tests/a.test.ts'],
-        analysisEvidenceRefs: ['tests/a.test.ts'], redRunRef: red.value.id }] },
+      tdd: { items: [{ itemId: 'item-b', selectedFiles: secondaryFiles,
+        analysisEvidenceRefs: [secondaryFiles.at(-1)], ...(redB ? { redRunRef: redB.value.id } : {}) }, { itemId: 'item-a', selectedFiles: ['tests/a.test.ts'],
+        analysisEvidenceRefs: ['tests/a.test.ts'], ...(red ? { redRunRef: red.value.id } : {}) },
+        ...(fullGate ? [{ itemId: 'item-full', selectedFiles: ['tests/a.test.ts'], analysisEvidenceRefs: ['package.json'] }] : [])] },
     },
-  }, 'd', { boundTaskId: d.id });
+  };
+  if (fullGate) {
+    const failed = await verify.execute({ itemIds: ['item-full'] }, { agent: dAgent });
+    assert.equal(failed.ok, false, JSON.stringify(failed));
+    assert.equal(failed.items[0].assessment, 'true-test-failure', JSON.stringify(failed));
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-full').count, 1);
+    assert.equal(service.currentGreenFailureBudget(chain.id, 'obligation-a').count, 1);
+    await assert.rejects(service.completeTask(d.id, handoff, 'd', { boundTaskId: d.id }), /green-verification-required/);
+    assert.equal(shellCalls, callsBeforeComplete + 1);
+    console.log('[v2-chain-smoke] user-required full repository gate blocked completion and debited only its own obligation');
+  } else {
+  await service.completeTask(d.id, handoff, 'd', { boundTaskId: d.id });
   assert.equal(service.snapshotSync().tasks.get(d.id)?.status, 'done', 'D must pass the production gate');
+  assert.equal(shellCalls, callsBeforeComplete, 'completion must reuse the persisted GREEN runs');
 
   assert.ok(lifecycleGuard(probeRequest), 'the same write must be blocked after D completes');
   // ---- DT: production review preflight and accepted review artifact ------
@@ -490,9 +600,9 @@ try {
     metadata: {
       review_evidence: {
         target: { kind: 'delivery', taskId: d.id, policyRef: activeContract.policyRef, planRef: activePlanRef, codeDigest: commitHash },
-        verdict: 'pass', acceptance: 'accepted', evidenceRefs: ['run:' + green.value.id, 'run:' + greenB.value.id], gaps: [], issues: [],
+        verdict: 'pass', acceptance: 'accepted', evidenceRefs: ['run:' + runA.id, 'run:' + runB.id], gaps: [], issues: [],
       },
-      reviewMode: { actual: 'managed', engineStatus: 'completed', evidenceRefs: ['run:' + green.value.id, 'run:' + greenB.value.id] },
+      reviewMode: { actual: 'managed', engineStatus: 'completed', evidenceRefs: ['run:' + runA.id, 'run:' + runB.id] },
       additional_repo_reviews: [{
         repo: repoB, commit_hash: commitB, branch: 'deliver/b', worktree_dir: worktreeB, verified: true,
       }],
@@ -513,10 +623,13 @@ try {
   // ---- W3: production publication, then completion ----------------------
   const w3 = await createPhaseCard(service, chain.id, 'w3', 'W3');
   await service.claimTask(w3.id, 'system');
+  const archive = scoped ? JSON.stringify(resolveRoleContractView(service.snapshotSync(), w3)) : '';
+  if (scoped) assert.match(archive, /验收范围外的断言失败.*extra\/tests\/a.test.ts/);
   const writer = memoryWriter();
   const publication = await provider.contractPublicationService().publishForTask(
     w3.id, '# delivery archive\n', writer,
   );
+  if (scoped) assert.match((await writer.read(publication.pagePath)).rawMd, /验收范围外的失败[\s\S]+extra\/tests\/a.test.ts/);
   assert.equal(publication.publication.phase, 'w3', 'W3 publication must be recorded as a w3 record');
   await service.completeTask(w3.id, {
     summary: 'archived',
@@ -614,6 +727,7 @@ try {
   assert.equal(git(repoB, 'rev-parse', 'HEAD').trim(), isolated ? baselineB : commitB);
   if (checkout) assert.equal(git(repo, 'rev-parse', 'HEAD').trim(), commitHash);
   console.log('[v2-chain-smoke] noCode=' + noCode + ' layout=' + layout + ' mode=' + mode + ' repos=2 D -> DT -> W3 -> retry -> replay passed; chain status: ' + finalChain.status);
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

@@ -432,6 +432,55 @@ describe('Dispatcher', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('keeps a running task owned across dispatcher restarts until the runner exits', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dispatch-owner-'));
+    const fixture = contractFixture();
+    const stateFile = join(dir, 'state.json');
+    const createService = () => new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+    const service = createService();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let owner: Dispatcher | undefined;
+    try {
+      const approval = { ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir } };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await service.createChain({ title: 'shared storage', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      const spec = await service.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      await service.approveSpecCard(spec.id, 'human');
+      const task = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+      owner = makeDispatcher(service, { stateFile, runner: { runTask: async (_taskId, identity) => {
+        await service.activateRuntimeAttempt(identity!, 1, 1, 0, new AbortController().signal, {
+          roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+        });
+        await held;
+      } } });
+      await owner.tick();
+      await vi.waitFor(() => expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('running'));
+      const other = createService();
+      const agents = { get: () => undefined };
+      const restart = () => makeDispatcher(other, { stateFile, agents }).tick();
+      await restart();
+      expect(other.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+      const watchdog = new Watchdog(other, { staleTimeoutSeconds: 60, maxRetries: 3 }, agents, join(dir, 'dispatcher.log'));
+      await watchdog.tick(Date.now() + 200_000);
+      expect(other.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+      release();
+      await owner.settled();
+      await restart();
+      expect(other.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+      expect(other.snapshotSync().events.filter(event => event.kind === 'runtime/interrupted')).toHaveLength(1);
+    } finally {
+      release();
+      await owner?.settled();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('persists a V2 round and reserved attempt before passing identity to the runner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-runtime-reserve-'));
     const fixture = contractFixture();

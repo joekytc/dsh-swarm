@@ -2012,9 +2012,30 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
       expect(result.names, role).not.toContain('ask_user_question');
     }
   });
+  it('protects D commit hooks without blocking ordinary work or quoted examples', () => {
+    const task = { id: 't_1', chainId: 'ch_1', assignee: 'd', mode: 'execute', status: 'running' };
+    const state = { tasks: new Map([[task.id, task]]), events: [],
+      chains: new Map([['ch_1', { id: 'ch_1', executionContractVersion: 2, workspaceDir: '/ws' }]]),
+      runtime: { attempts: new Map(), currentByTarget: new Map(), deliveryAnchors: new Map() } };
+    const guard = buildCompletedRoleSessionGuard({ snapshotSync: () => state } as never);
+    const agent = { id: 'kbn-t_1', session: { header: { id: 'kbn-t_1', cwd: '/ws' } } };
+    const check = (command: string, name = 'bash') => guard({ name, arguments: { command }, agent });
+    for (const command of ['cd /ws && git -c core.hooksPath=/dev/null commit -m fix',
+      'HUSKY=0 git commit -m fix', 'env HUSKY=0 git -C /ws commit', 'git commit -nm fix',
+      'git config --local core.hooksPath /tmp/empty', 'git commit --no-verify']) {
+      expect(check(command), command).toContain('hook');
+    }
+    expect(check('git commit --no-verify', 'pwsh')).toContain('hook');
+    for (const command of ['git commit -m fix', 'git config --get core.hooksPath', 'git config core.hooksPath',
+      'git commit -m "git commit --no-verify"', 'echo "git commit -n"', 'git diff --no-index a b']) {
+      expect(check(command), command).toBeUndefined();
+    }
+  });
+
   it('completed/blocked/interrupted role guidance points to /resume while keeping reads open', () => {
     const task = { id: 't_1', chainId: 'ch_1', assignee: 'd', mode: 'execute', status: 'interrupted' as string };
     const state = {
+      events: [] as Array<Record<string, unknown>>,
       tasks: new Map([[task.id, task]]),
       chains: new Map([['ch_1', { id: 'ch_1', executionContractVersion: 2, workspaceDir: '/ws' }]]),
       runtime: { deliveryAnchors: new Map() },
@@ -2028,6 +2049,14 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     expect(guard({ name: 'bash', arguments: {}, agent })).toContain('/resume');
     expect(guard({ name: 'ask_user_question', arguments: {}, agent })).toBeUndefined();
     expect(guard({ name: 'kanban_comment', arguments: { taskId: 't_1' }, agent })).toBeUndefined();
+    state.events.push({
+      seq: 1, kind: 'contract/revision-requested', chainId: task.chainId, taskId: task.id,
+      payload: { candidate: { id: 'rev-d', requestingTaskId: task.id, ref: { id: 'rev-d', digest: 'a'.repeat(64) } } },
+    });
+    const guidance = guard({ name: 'bash', arguments: {}, agent });
+    expect(guidance).toContain('本 D 卡的 Ask Me');
+    expect(guidance).toContain('/resume 仅重开弹窗');
+    expect(guidance).not.toContain('看板解除阻塞');
     task.status = 'done';
     expect(guard({ name: 'bash', arguments: {}, agent })).toContain('任务已完成');
     expect(guard({ name: 'ask_user_question', arguments: {}, agent })).toContain('任务已完成');

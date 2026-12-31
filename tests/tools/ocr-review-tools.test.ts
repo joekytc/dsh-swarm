@@ -68,6 +68,20 @@ const previewJson = JSON.stringify({
 });
 
 describe('ocr_review tool', () => {
+  it('binds preview to the delivered range unless the reviewer explicitly selects a ref', async () => {
+    const deps = baseDeps({ deliveryRange: repo => repo === '/ws/repo' ? { from: 'base', to: 'delivered' } : undefined });
+    const tool = toolOf(deps);
+    await tool.execute({ sub: 'preview' });
+    await tool.execute({ sub: 'preview', commit: 'other' });
+    await tool.execute({ sub: 'preview', repo: '/other' });
+    const calls = vi.mocked(deps.runOcrFn).mock.calls;
+    expect(calls[0]![0]).toContain('base');
+    expect(calls[0]![0]).toContain('delivered');
+    expect(calls[1]![0]).toContain('other');
+    expect(calls[1]![0]).not.toContain('base');
+    expect(calls[2]![0]).not.toContain('delivered');
+  });
+
   it('hands an excluded-only or malformed preview to independent review and releases the scope', async () => {
     let stdout = JSON.stringify({ mode: 'commit', reviewable_files: [], excluded_files: [{path: 'tests/logic.any', exclude_reason: 'default_path'}] });
     const run = vi.fn(async (args: string[]) => ({ stdout: args[0] === 'review' ? '{"status":"completed","comments":[]}' : stdout, stderr: '' }));

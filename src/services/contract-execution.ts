@@ -1,12 +1,14 @@
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { lstat, readFile, realpath } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import type {
   ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution,
   ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, ResolvedRunRequest, RunAssessment,
-  PendingRunRecord, RunRecord, RunRequest, VerificationItem,
+  PendingRunRecord, RunRecord, RunRequest, VerificationItem, VerificationScope,
 } from '../domain/execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
-import { approvedRepoBindings, canonicalExecutionSourceRefs, commandSelectionFiles, executionSourceIssue, greenSelectionIssue, greenSelectionMode, resolveContract, planExecutionArgv } from '../domain/contract-policy.js';
+import { approvedRepoBindings, canonicalExecutionSourceRefs, commandSelectionFiles, executionSourceIssue, greenSelectionIssue, greenSelectionMode, resolveContract, planExecutionArgv, verifiedItemScope } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
 import { decideVerificationVerdict, parseRunnerSummary } from '../domain/verification-verdict.js';
@@ -16,6 +18,7 @@ import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { validateRuntimeIdentity } from '../domain/runtime-execution.js';
 import { parseProjectMethodSourceRef, readProjectMethodArgv, validProjectMethodSourceRef } from '../domain/project-method.js';
 import { codeStateInputDigest } from '../domain/code-state.js';
+import { scopeReport } from './verification-scope-report.js';
 
 export { codeStateInputDigest };
 
@@ -92,7 +95,7 @@ export interface ManagedContractExecution extends ContractExecution {
     stdout: { text: string; truncated: boolean; spillPath?: string };
     stderr: { text: string; truncated: boolean; spillPath?: string };
   }): Promise<OperationResult<RunRecord>>;
-  /** Close a persisted interrupted pending run when its host observation is unavailable; never certifies a result. */
+  /** Settle a persisted request from its recorded run, or close it as unknown when the host observation is unavailable. */
   closeInterruptedRun(request: RunRequest): Promise<OperationResult<RunRecord>>;
 }
 
@@ -232,9 +235,13 @@ async function resolveProjectScriptMethod(
   if (!['npm', 'pnpm', 'yarn', 'bun'].includes(packageManager)) {
     return { ok: false, code: 'project-method-package-manager-unsupported' };
   }
-  const argv = packageManager === 'bun'
-    ? ['bun', 'run', scriptName, '--', ...selectedFromPackage]
-    : [packageManager, 'run', scriptName, '--', ...selectedFromPackage];
+  // npm consumes the separator. Other managers can forward it to the
+  // runner, turning an explicit Vitest file selection into a repository run.
+  if (selectedFromPackage.some(file => !file || file.startsWith('-')) || words.includes('--')) {
+    return { ok: false, code: 'project-method-selection-outside-package' };
+  }
+  const separator = packageManager === 'npm' ? ['--'] : [];
+  const argv = [packageManager, 'run', scriptName, ...separator, ...selectedFromPackage];
   return { ok: true, argv, runner, sourcePath: parsed.path, sourcePaths: [parsed.path], cwd: packageDir };
 }
 function validArtifact(value: unknown): value is ArtifactRef {
@@ -477,6 +484,10 @@ class ContractExecutionService implements ManagedContractExecution {
         });
       }).then(result => result).catch(() => fail('needs-evidence', 'execution-origin-untrusted', ['origin'], 'Start from a verified host entry action for this execution origin'));
     }
+    if (frozenRequest.origin === 'd-gate' && activeRunRequests.has(frozenRequest.requestId)) {
+      return this.resolveTrustedEntry().then(entry => trustedEntryFailure(frozenRequest, entry)
+        ?? fail('correctable', 'run-request-active', ['requestId'], 'Wait for the existing host execution to settle before retrying this request'));
+    }
     const entry = this.resolveTrustedEntry();
     const promise = entry.then(actualEntry => {
       const failure = trustedEntryFailure(frozenRequest, actualEntry);
@@ -615,6 +626,9 @@ class ContractExecutionService implements ManagedContractExecution {
         if (!item || item.method !== 'automated' || !item.runner || !item.argv.length) {
           return fail('correctable', 'verification-item-not-executable', ['itemId'], 'Select an active automated verification item');
         }
+        const scope = verifiedItemScope(item, policy.body);
+        if (scope && request.methodSourceRef) return fail('correctable', 'verification-scope-mismatch', ['methodSourceRef'],
+          'Run the bound plan item. Request an approved revision if its method must change.');
         const issue = greenSelectionIssue(plan.body.items, policy.body, request.origin === 'd-gate' ? undefined : item.id);
         if (issue) {
           if (request.origin === 'dt-recheck' && issue.field === 'selection') {
@@ -641,6 +655,11 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         const planCwd = executionCwd(worktreeDir, item.cwd);
         if (!planCwd) return fail('correctable', 'invalid-plan-cwd', ['cwd'], 'Use a worktree-relative directory inside the approved task workspace');
+        if (scope && !await Promise.all([realpath(worktreeDir), realpath(planCwd)])
+          .then(([root, directory]) => directory === resolve(root, scope.cwd), () => false)) {
+          return fail('needs-evidence', 'verification-scope-directory-unavailable', ['cwd'],
+            'Restore the approved verification directory inside the delivery checkout.');
+        }
         let actualRunner = item.runner;
         let methodSourcePaths: string[] = [];
         let cwd = planCwd;
@@ -699,8 +718,12 @@ class ContractExecutionService implements ManagedContractExecution {
               : '. D must verify declared bootstrap outputs and restore missing approved sources. The host must repair artifact storage or digest faults. Retry only after verification.'));
         }
         const typedSourceArtifacts = sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact);
+        const goScope = scope?.kind === 'go-packages'
+          || (scope?.kind === 'repository' && item.argv[0] === 'go' && item.argv[1] === 'test');
+        const environment = goScope ? { ...VERIFICATION_ENV, GOENV: 'off', GOWORK: 'off', GOFLAGS: '', GOTOOLCHAIN: 'local' } : VERIFICATION_ENV;
         const environmentRef = await this.deps.artifacts.putJson({
           platform: process.platform, nodeVersion: process.versions.node, runner: actualRunner,
+          ...(goScope ? { goWorkspace: 'off', goFlags: '', goToolchain: 'local' } : {}),
         });
         if (!validArtifact(environmentRef) || !environmentRef.complete || environmentRef.mediaType !== 'application/json') {
           return fail('technical-fault', 'environment-evidence-unavailable', ['environmentRef'], 'Persist a complete non-sensitive runner environment note');
@@ -720,7 +743,17 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         const timeoutMs = await this.deps.timeoutMs(item);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return fail('needs-evidence', 'execution-timeout-unavailable', ['timeoutMs'], 'Resolve the configured bounded host timeout');
-        const executedArgv = request.methodSourceRef ? [...argv] : planExecutionArgv(item, policy.body, argv);
+        let executedArgv = request.methodSourceRef ? [...argv] : planExecutionArgv(item, policy.body, argv);
+        if (scope?.kind === 'files' || (scope?.kind === 'repository' && item.runner === 'vitest' && item.verificationType === 'test')) {
+          const runnerEntry = resolveVitestEntry(cwd);
+          if (!runnerEntry) return fail('needs-evidence', 'verification-runner-unavailable', ['runner'],
+            'Restore the approved checkout’s installed Vitest runner and retry the same verification item.');
+          executedArgv = [process.execPath, runnerEntry, ...executedArgv.slice(1),
+            '--allowOnly=false', '--reporter', verificationReporterPath()];
+        }
+        if (needsProjectFileReport(request, item, actualRunner, executedArgv)) {
+          executedArgv.push('--allowOnly=false', '--reporter', verificationReporterPath());
+        }
         if (!executedArgv.length || !executedArgv[0].trim()) {
           return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
         }
@@ -789,7 +822,7 @@ class ContractExecutionService implements ManagedContractExecution {
           try {
             hostResult = await this.deps.exec({
               command: resolved.command, workdir: resolved.cwd, timeoutMs,
-              env: VERIFICATION_ENV,
+              env: environment,
               signal: controller.signal,
               onStarted: async execution => {
                 this.handles.set(request.requestId, execution);
@@ -855,8 +888,7 @@ class ContractExecutionService implements ManagedContractExecution {
           };
           let assessment: RunAssessment;
           try {
-            assessment = this.assess(run, 'running', hostResult.stdout, hostResult.stderr,
-              resolved.runner ?? item.runner, item.verificationType, item.argv);
+            assessment = await this.assessArchivedRun(run, 'running', item, resolved.runner ?? item.runner, scope, request);
           } catch (error) {
             await markInterrupted();
             return fail('technical-fault', 'run-assessment-unavailable', ['assessment'], `The run was not committed because its assessment could not be constructed: ${errorText(error)}`);
@@ -922,33 +954,27 @@ class ContractExecutionService implements ManagedContractExecution {
     if (!pending || !item) {
       return unavailable('The run exists without its frozen request or plan item; restore both before assessing it');
     }
-    if (!this.deps.artifacts.readOutput) {
-      return unavailable('The run exists without its assessment and the bound output reader is unavailable; restore the artifact reader before assessing it');
-    }
-    let stdout: string;
-    let stderr: string;
-    try {
-      stdout = await this.deps.artifacts.readOutput(run.id, 'stdout', run.stdout);
-      stderr = await this.deps.artifacts.readOutput(run.id, 'stderr', run.stderr);
-    } catch (error) {
-      return unavailable(`The run exists without its assessment and its bound output is unreadable: ${errorText(error)}`);
-    }
     let assessment: RunAssessment;
     try {
-      assessment = this.assess(
-        run, pending.state,
-        { text: stdout, truncated: !run.stdout.complete },
-        { text: stderr, truncated: !run.stderr.complete },
-        pending.request.runner ?? item.runner, item.verificationType, item.argv,
-      );
+      const policy = index.policies.get(`${run.policyRef.id}:${run.policyRef.revision}`);
+      assessment = await this.assessArchivedRun(run, pending.state, item, pending.request.runner ?? item.runner,
+        policy ? verifiedItemScope(item, policy.body) : undefined, pending.request.request);
     } catch (error) {
       return fail('technical-fault', 'run-assessment-unavailable', ['assessment'],
         `The run exists but its assessment could not be constructed: ${errorText(error)}`);
     }
+    const identity = caller.runtimeIdentity
+      ? this.deps.resolveReconciliationIdentity
+        ? await this.deps.resolveReconciliationIdentity(pending.request.request, caller.runtimeIdentity)
+        : caller.runtimeIdentity
+      : undefined;
+    if (caller.runtimeIdentity && !identity) {
+      return unavailable('The original runtime binding is unavailable; restore it before assessing the run');
+    }
     const guard: ContractExecutionCommitGuard = {
       chainId: run.chainId, taskId: run.taskId, requestId: run.requestId,
       policyRef: run.policyRef, planRef: run.planRef,
-      ...(caller.runtimeIdentity ? { runtimeIdentity: caller.runtimeIdentity } : {}),
+      ...(identity ? { runtimeIdentity: identity } : {}),
     };
     if (!await this.commit({ type: 'contract/run-assessed', chainId: run.chainId, assessment }, guard)) {
       return fail('technical-fault', 'run-assessment-cas-failed', ['assessment'],
@@ -1064,9 +1090,15 @@ class ContractExecutionService implements ManagedContractExecution {
     const pending = index.pendingRuns.get(request.requestId);
     const item = index.plans.get(`${request.expectedPlanRef.id}:${request.expectedPlanRef.revision}`)?.body.items
       .find(value => value.id === request.itemId && value.method === 'automated');
-    if (!pending || !item || canonicalDigest(pending.request.request) !== canonicalDigest(request)
-      || [...index.runs.values()].some(value => value.requestId === request.requestId)) {
+    if (!pending || !item || canonicalDigest(pending.request.request) !== canonicalDigest(request)) {
       return fail('correctable', 'reconciliation-target-unavailable', ['requestId'], 'Only an exact unresolved pending run may be closed');
+    }
+    const recorded = [...index.runs.values()].find(value => value.requestId === request.requestId);
+    if (recorded) {
+      const recovered = await this.recoverAssessment(recorded, index, entry.caller);
+      return recovered
+        ? recovered.ok ? { ok: true, value: recorded } : recovered
+        : fail('correctable', 'reconciliation-target-unavailable', ['requestId'], 'Only an exact unresolved pending run may be closed');
     }
     const callerIdentity = entry.caller.runtimeIdentity;
     if (!callerIdentity) {
@@ -1204,6 +1236,77 @@ class ContractExecutionService implements ManagedContractExecution {
     }
   }
 
+  private async assessArchivedRun(
+    run: RunRecord, checkpoint: PendingRunRecord['state'], item: VerificationItem, runner: string | null, scope: VerificationScope | undefined, request: RunRequest,
+  ): Promise<RunAssessment> {
+    const unavailable = { text: '', truncated: true };
+    if (checkpoint === 'running' && run.stdout.complete && run.stderr.complete && this.deps.artifacts.readOutput) {
+      let streams: [string, string];
+      try {
+        streams = await Promise.all([
+          this.deps.artifacts.readOutput(run.id, 'stdout', run.stdout),
+          this.deps.artifacts.readOutput(run.id, 'stderr', run.stderr),
+        ]);
+      } catch {
+        // A missing, oversized or corrupt report cannot certify or debit a run.
+        const assessment = this.assess(run, checkpoint, unavailable, unavailable, runner, item.verificationType, item.argv);
+        return assessment.category === 'unknown' ? { ...assessment,
+          explanation: 'The archived report could not be read and verified. Restore the report or use an approved method that produces a bounded equivalent report.',
+        } : assessment;
+      }
+      if (scope && item.verificationType === 'test') return this.assessScope(run, checkpoint, scope, streams[0], streams[1], item);
+      if (needsProjectFileReport(request, item, runner, run.argv)) {
+        const files = request.selectedFiles;
+        const scope: VerificationScope = { kind: 'files', files, cwd: item.cwd, repoIndex: item.repoIndex ?? 0 };
+        return this.assessScope(run, checkpoint, scope, streams[0], streams[1], item, true);
+      }
+      return this.assess(run, checkpoint, { text: streams[0], truncated: false },
+        { text: streams[1], truncated: false }, runner, item.verificationType, item.argv);
+    }
+    return this.assess(run, checkpoint, unavailable, unavailable, runner, item.verificationType, item.argv);
+  }
+
+  private async assessScope(
+    run: RunRecord, checkpoint: PendingRunRecord['state'], scope: VerificationScope,
+    stdout: string, stderr: string, item: VerificationItem, requireExactFiles = false,
+  ): Promise<RunAssessment> {
+    const base = this.assess(run, checkpoint, { text: '', truncated: true }, { text: '', truncated: true },
+      item.runner, item.verificationType, item.argv);
+    if (base.category !== 'unknown' || run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete') return base;
+    const modulePath = scope.kind === 'go-packages' ? await this.archivedGoModule(run, scope.cwd) : undefined;
+    // pnpm emits its command and lifecycle exit notice on stderr even for a
+    // pure assertion failure. Never ignore additional diagnostics.
+    const diagnostics = requireExactFiles && run.argv[0] === 'pnpm'
+      ? stderr.split(/\r?\n/).filter(line => !/^\$ vitest run [^\r\n]+$/.test(line)
+        && line !== '[ELIFECYCLE] Command failed with exit code 1.').join('\n')
+      : stderr;
+    const verdict = !diagnostics.trim() || run.process.exitCode === 0
+      ? scopeReport(scope, run, stdout, modulePath, requireExactFiles) : { status: 'unknown' as const, count: 0 };
+    if (verdict.status === 'unknown') return { ...base,
+      explanation: 'The report does not establish complete results for the approved scope. Check the runner and its reported files or packages. Obtain a complete report for the same scope or request an approved method revision.' };
+    const category = verdict.status === 'pass'
+      ? run.origin === 'red-capture' ? 'unknown' : 'satisfied'
+      : run.origin === 'red-capture' ? 'expected-red' : 'true-test-failure';
+    const notices = verdict.outside?.slice(0, 6) ?? [];
+    return { ...base, category, caseCount: verdict.count, observedFiles: verdict.observedFiles ?? null,
+      failureObligationIds: category === 'true-test-failure' ? run.obligationIds : [],
+      explanation: `${verdict.count} cases executed in the approved scope. Result: ${verdict.status}.`
+        + (notices.length ? ` Outside-scope assertion failures for final summary: ${notices.join(', ')}.` : '') };
+  }
+
+  private async archivedGoModule(run: RunRecord, cwd: string): Promise<string | undefined> {
+    const expected = cwd === '.' ? 'go.mod' : cwd + '/go.mod';
+    for (const ref of run.before.inputs) {
+      if (ref.mediaType !== 'application/json') continue;
+      const value = await this.deps.artifacts.readJson(ref).catch(() => null) as { sourceRef?: unknown; base64?: unknown } | null;
+      if (value?.sourceRef !== expected || typeof value.base64 !== 'string' || canonicalDigest(value) !== ref.sha256) continue;
+      const manifest = Buffer.from(value.base64, 'base64').toString('utf8');
+      const declarations = [...manifest.matchAll(/^\s*module[ \t]+([\w./@+-]+)[ \t]*(?:\/\/[^\n]*)?$/gm)];
+      if (declarations.length === 1) return declarations[0]![1];
+    }
+    return undefined;
+  }
+
   private assess(
     run: RunRecord, checkpoint: PendingRunRecord['state'],
     rawStdout: { text: string; truncated: boolean }, rawStderr: { text: string; truncated: boolean },
@@ -1248,6 +1351,8 @@ class ContractExecutionService implements ManagedContractExecution {
       || process.signal !== null || process.timedOut || process.aborted) {
       category = 'infrastructure';
       explanation = 'The host execution was interrupted or failed before test assertions could be trusted.';
+    } else if (run.origin === 'd-gate' && (run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete')) {
+      explanation = 'The controlled input snapshot is incomplete. Complete the input manifest and obtain a fresh verification run.';
     } else if (verificationType === 'command') {
       if (run.origin !== 'red-capture' && process.exitCode === 0 && completeText
         && run.before.inputCoverage === 'complete' && run.after.inputCoverage === 'complete') {
@@ -1346,6 +1451,27 @@ class ContractExecutionService implements ManagedContractExecution {
     };
   }
 
+}
+
+// Older V2 plans have no approved structured scope. The selected test files
+// still constrain a project-script override. Never infer a narrower success
+// from a broad run or debit unrelated failures when recovering its report.
+function needsProjectFileReport(request: RunRequest, item: VerificationItem, runner: string | null, argv: readonly string[]) {
+  return item.verificationType === 'test' && runner === 'vitest' && argv[0] === 'pnpm'
+    && !!request.methodSourceRef && parseProjectMethodSourceRef(request.methodSourceRef)?.kind === 'script'
+    && request.selectedFiles.length > 0;
+}
+
+function verificationReporterPath(): string {
+  const extension = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
+  return fileURLToPath(new URL('./verification-vitest-reporter' + extension, import.meta.url));
+}
+
+function resolveVitestEntry(cwd: string): string | null {
+  try {
+    const manifest = createRequire(resolve(cwd, 'package.json')).resolve('vitest/package.json');
+    return resolve(dirname(manifest), 'vitest.mjs');
+  } catch { return null; }
 }
 
 /**

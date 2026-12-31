@@ -7,15 +7,42 @@ import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { isAllowedRepoEvidencePagePath } from './page-path.js';
 
 const TIMEOUT_MS = 6_000;
+/** Critical checklist lookup gets its own budget: a false "no checklist" costs a whole chain start. */
+const CHECKLIST_SEARCH_TIMEOUT_MS = 15_000;
 
 /** KB 客户端最小检索面（WikiVaultClient / LocalWikiClient 均满足）。 */
 type WikiSearchClient = { search(q: string): Promise<WikiSearchResult[]> };
+
+export type ChecklistSearchOutcome =
+  | { ok: true; paths: string[] }
+  | { ok: false; reason: 'timeout' | 'unavailable' };
+
+class ChecklistSearchTimeoutError extends Error {
+  constructor() {
+    super('checklist search timed out');
+    this.name = 'ChecklistSearchTimeoutError';
+  }
+}
 
 async function withTimeout<T>(p: Promise<T>): Promise<T | null> {
   try {
     return await Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), TIMEOUT_MS))]);
   } catch {
     return null;
+  }
+}
+
+async function withStrictTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ChecklistSearchTimeoutError()), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -74,7 +101,25 @@ export async function recallMemoryIndex(wiki: WikiSearchClient, opts: { requirem
 
 /** /openspec: 恢复路径复用：搜【需求】候选清单页（pagePrefix 前缀 top5；local 调用方传 wiki/queries/checklists/）。 */
 export async function searchChecklists(wiki: WikiSearchClient, pagePrefix = 'projects/'): Promise<string[]> {
-  const r = await withTimeout(wiki.search('【需求】'));
-  if (!r) return [];
-  return r.map((x) => x.path).filter((p) => p.startsWith(pagePrefix));
+  const outcome = await searchChecklistsResult(wiki, pagePrefix);
+  return outcome.ok ? outcome.paths : [];
+}
+
+/**
+ * /openspec: distinguish "search failed/timed out" from "no matching checklist".
+ * The old helper collapsed both into an empty array and the route told the model
+ * the KB had no page — even when the saved checklist was present but the search
+ * exceeded the 6s memory-index budget. One bounded retry; never silently empty.
+ */
+export async function searchChecklistsResult(wiki: WikiSearchClient, pagePrefix = 'projects/'): Promise<ChecklistSearchOutcome> {
+  let last: 'timeout' | 'unavailable' = 'unavailable';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const r = await withStrictTimeout(wiki.search('【需求】'), CHECKLIST_SEARCH_TIMEOUT_MS);
+      return { ok: true, paths: r.map((x) => x.path).filter((p) => p.startsWith(pagePrefix)) };
+    } catch (error) {
+      last = error instanceof ChecklistSearchTimeoutError ? 'timeout' : 'unavailable';
+    }
+  }
+  return { ok: false, reason: last };
 }

@@ -222,7 +222,11 @@ describe('production role contract view resolver', () => {
     };
     try {
       const run = { ...fixture.run, taskId: developer.id, sessionId: developer.sessionId };
-      for (const prompt of render()) expect(prompt).toContain('GREEN item=item-a status=missing');
+      for (const prompt of render()) {
+        expect(prompt).toContain('GREEN item=item-a status=missing');
+        expect(prompt).toContain('kanban_verify');
+        expect(prompt).toContain('greenRunRef');
+      }
       index.runs.set(run.id, run);
       appendSatisfiedAssessment(state, run, 'first');
       for (const prompt of render()) {

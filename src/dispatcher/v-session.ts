@@ -1,6 +1,7 @@
+import { pendingRevision } from '../domain/block-recovery.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
-import type { UserMessage } from '@deepseek-ai/dsh-session';
+import { SessionId, type UserMessage } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools';
 import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -59,10 +60,12 @@ type BlockedReviewDispatch = {
 const blockedReviewByAgent = new WeakMap<object, BlockedReviewDispatch>();
 
 export function blockReviewState(state: BoardState, taskId: string) {
+  const task = state.tasks.get(taskId);
+  const awaitingApproval = !!task && !!pendingRevision(state, task);
   const blockSeq = state.events.findLast(event => event.taskId === taskId && event.kind === 'task/blocked')?.seq ?? -1;
   const reviewed = state.events.some(event => event.taskId === taskId && event.kind === 'task/commented'
     && event.seq > blockSeq && String(event.payload['body'] ?? '').startsWith(BLOCK_REVIEW_PREFIX));
-  return { blockSeq, reviewed };
+  return { blockSeq, reviewed, awaitingApproval };
 }
 
 export async function runVBlockedReview(
@@ -163,7 +166,6 @@ export async function getVAgent(
     return agent!;
   };
   const reconcileActiveAttemptSession = async (): Promise<void> => {
-    if (!orch.sessionId) return;
     const state = await deps.kanban.snapshot();
     const runtime = state.runtime;
     if (!runtime?.currentByTarget || !runtime.attempts) return;
@@ -172,6 +174,24 @@ export async function getVAgent(
     };
     const key = runtimeTargetKey(target);
     const current = runtime.currentByTarget.get(key);
+    if (!orch.sessionId) {
+      const prior = [...runtime.attempts.values()].reverse().find(attempt =>
+        attempt.identity.target.kind === 'orchestration' && attempt.identity.target.chainId === orch.chainId
+        && (!current?.attemptId || attempt.identity.attemptId === current.attemptId));
+      const id = prior?.identity.sessionId;
+      if (id && (id === `kbn-v-${orch.chainId}` || id.startsWith(`kbn-v-${orch.chainId}-`))) {
+        if (liveHostAgent(id)) recordSessionId(id);
+        else if (hostCanVerifySession()) {
+          const stored = await deps.ctx.get('sessionPersistence')!.stat(SessionId(id));
+          if (stored) {
+            if (stored.header?.id !== id || stored.header?.cwd !== state.chains.get(orch.chainId)?.workspaceDir) {
+              throw new Error('V session identity or workspace mismatch; verify the bound host session before resuming');
+            }
+            recordSessionId(id);
+          }
+        }
+      }
+    }
     if (!current?.attemptId || current.interruptionId) return;
     const existing = [...runtime.attempts.values()].find(attempt =>
       attempt.identity.attemptId === current.attemptId
@@ -314,7 +334,8 @@ export async function getVAgent(
         return { kind: 'deny', reason: 'V blocked review only allows [blocked-review] comments on the listed blocked tasks.' };
       }
       const state = await deps.kanban.snapshot();
-      const { blockSeq, reviewed } = blockReviewState(state, args.taskId);
+      const { blockSeq, reviewed, awaitingApproval } = blockReviewState(state, args.taskId);
+      if (awaitingApproval) return { kind: 'deny', reason: 'The pending D revision is handled by Ask Me in its own card.' };
       if (state.tasks.get(args.taskId)?.status !== 'blocked' || blockSeq !== review.blockEpochs.get(args.taskId)) {
         return { kind: 'deny', reason: 'This task block has changed. Wait for the next blocked review.' };
       }

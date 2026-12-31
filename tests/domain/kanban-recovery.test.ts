@@ -48,7 +48,9 @@ describe('kanban failure routing', () => {
       + 'Ordinary continuation cannot approve it; call kanban_approve_tdd_revision(rev-t_a_1-abcd) in that session');
     expect(result.code).toBe('revision-approval-required');
     expect(result.owner).toBe('human');
-    expect(result.nextAction).toContain('kanban_approve_tdd_revision(rev-t_a_1-abcd)');
+    expect(result.nextAction).toContain('rev-t_a_1-abcd');
+    expect(result.nextAction).toContain('本 D 卡会话');
+    expect(result.nextAction).toContain('/resume');
     expect(result.nextAction).toContain('Ask Me');
     expect(result.doNot).toContain('绕过');
   });

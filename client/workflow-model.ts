@@ -1454,7 +1454,7 @@ const AUDIT_OPTION = '确认产物归属，解除最终汇报阻塞';
 const BUDGET_OPTION = '在任务卡批准追加有限验证预算，或收窄范围/停止';
 const REWORK_OPTION = '在任务卡批准新增返工窗口，或停止返工';
 const REVISION_FOLLOWUP_OPTION = '等待 D 通过受控修订路径提交方法修订结果';
-const D_REVISION_APPROVAL_OPTION = '在拥有者主会话调用 kanban_approve_tdd_revision 并通过 Ask Me 批准或拒绝';
+const D_REVISION_APPROVAL_OPTION = '在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗';
 const AUTHORIZATION_OPTION = '授予或拒绝所需权限';
 const QUALITY_OPTION = '决定接受现状、调整范围或停止交付';
 const EXHAUSTED_OPTION = '决定是否追加恢复窗口、调整范围或停止';
@@ -1523,7 +1523,7 @@ function decisionSuggestionOf(category: DecisionCategory): string | null {
     case 'rework-limit': return '先核对未关闭的评审问题，再决定是否追加返工窗口。';
     case 'superseded-gate': return '合同修订已取代旧质量窗口；继续只会清理旧门禁，不会追加新窗口。';
     case 'plan-revision': return '先核对修订对范围、风险和预算的影响，再批准或拒绝。';
-    case 'd-revision-approval': return '先核对候选对批准方法、范围、风险和预算的影响，再在拥有者主会话通过 Ask Me 批准或拒绝。';
+    case 'd-revision-approval': return '先核对候选对批准方法、范围、风险和预算的影响，再在原 D 卡会话通过 Ask Me 批准或拒绝。';
     case 'authorization': return '只对明确的权限和用途授予访问，不扩大授权范围。';
     case 'quality-failure': return '先核对失败证据与影响范围，再决定接受、调整范围或停止。';
     case 'exhausted': return '先核对已尝试的恢复与当前缺口，再决定下一步。';
@@ -1625,7 +1625,7 @@ function taskFailurePayloadOf(task: Task, events: readonly KanbanEvent[]): {
 
 function revisionApprovalOption(candidateId: string | null): string {
   return candidateId
-    ? `在拥有者主会话调用 kanban_approve_tdd_revision(${candidateId}) 并通过 Ask Me 批准或拒绝`
+    ? `${D_REVISION_APPROVAL_OPTION}（${candidateId}）`
     : D_REVISION_APPROVAL_OPTION;
 }
 
@@ -1647,14 +1647,14 @@ function pendingRevisionCandidateId(
     ? /^\[revision-request\] candidateId=([^;\s]+)/.exec(String(comment.payload['body']))?.[1] : undefined;
   if (fromComment) return fromComment;
   return failure.nextAction
-    ? /^Review candidate (\S+) in the owning session/i.exec(failure.nextAction)?.[1] ?? null
+    ? /^Review candidate (\S+) in the (?:owning|D card) session/i.exec(failure.nextAction)?.[1] ?? null
     : null;
 }
 
 function dRevisionDecisionFact(candidateId: string | null): string {
   return candidateId
-    ? `D 已提交方法修订候选 ${candidateId}，等待拥有者主会话通过 Ask Me 明确批准；未批准前不会使用新方法继续。`
-    : 'D 已提交方法修订候选，等待拥有者主会话通过 Ask Me 明确批准；未批准前不会使用新方法继续。';
+    ? `D 已提交方法修订候选 ${candidateId}，等待你在原 D 卡会话通过 Ask Me 明确批准；未批准前不会使用新方法继续。`
+    : 'D 已提交方法修订候选，等待你在原 D 卡会话通过 Ask Me 明确批准；未批准前不会使用新方法继续。';
 }
 
 export function taskDecisionOf(
@@ -1877,7 +1877,7 @@ export function taskWaitingOf(
     return {
       waitingFor: category === 'd-revision-approval' ? '等待方法修订审批' : '等待你的决定',
       nextStep: category === 'd-revision-approval'
-        ? '在拥有者主会话通过 Ask Me 对精确修订候选批准或拒绝'
+        ? '在原 D 卡会话通过 Ask Me 对精确修订候选批准或拒绝'
         : '查看本卡事实、选项与后果后作出决定',
       risk: category !== 'unknown' && category !== 'paused'
         ? attention.reason || null : null,

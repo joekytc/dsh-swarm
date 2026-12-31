@@ -12,15 +12,17 @@ import { approvedPolicyAdmission, seedV2TaskStateForDownstreamTest } from '../he
 
 const dirs: string[] = [];
 
-async function pFixture() {
+async function pFixture(runnerConstraints: string[] = [], checklist: string | null = null) {
   const dir = mkdtempSync(join(tmpdir(), 'completion-preflight-'));
   dirs.push(dir);
   const fixture = contractFixture();
+  const body = { ...fixture.policy.body, runnerConstraints };
+  fixture.policy = { ...fixture.policy, body, ref: { ...fixture.policy.ref, digest: canonicalDigest(body) } };
   dirs.push(fixture.tempDir);
   const service = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
   service.setChecklistLifecycleHook((task, handoff, state) => evaluateChecklistLifecycle(task, handoff, state, {
     resolveExecutionDir: () => fixture.tempDir,
-    readText: () => null,
+    readText: () => checklist,
     readCommitDiff: () => null,
   }));
   const approval = {
@@ -63,6 +65,30 @@ function pMetadata(fixture: ReturnType<typeof contractFixture>, planBody: PlanBo
 }
 
 describe('shared completion preflight', () => {
+  it('shows P the actual constraint indexes without inventing evidence or asking for policyRef', async () => {
+    const constraints = ['Run tests offline', 'No lockfile changes'];
+    const { service, task, fixture } = await pFixture(constraints, '- [ ] Check target-a <!-- dsh-task:1.1 -->');
+    const descriptor = await service.completionDescriptor(task.id, 'p', { boundTaskId: task.id });
+    expect(descriptor).toMatchObject({
+      systemFacts: { runnerConstraints: constraints, planGuidance: expect.stringContaining('policyRef') },
+      skeleton: { execution_plan: { constraintEvidence: [
+        { constraintIndex: 0, sourceRefs: [] }, { constraintIndex: 1, sourceRefs: [] },
+      ] } },
+    });
+    const plan = { ...fixture.plan.body, policyRef: fixture.policy.ref };
+    const check = (body: PlanBody) => service.preflightCompletion(task.id, {
+      summary: 'plan', metadata: pMetadata(fixture, body), completedAt: Date.now(),
+    }, 'p', { boundTaskId: task.id, recordRejection: false });
+    expect((await check(plan)).errors.some(issue => issue.path.includes('constraintEvidence'))).toBe(true);
+    const withoutPolicyRef = Object.fromEntries(
+      Object.entries(plan).filter(([key]) => key !== 'policyRef'),
+    );
+    const fixed = await check({ ...withoutPolicyRef, constraintEvidence: constraints.map((text, constraintIndex) => ({
+      constraintIndex, sourceRefs: ['analysis-a'], explanation: text,
+    })) } as unknown as PlanBody);
+    expect(fixed.ok, JSON.stringify(fixed.errors)).toBe(true);
+  });
+
   it('reports the exact unapproved target through the P completion entry', async () => {
     const f = await pFixture();
     const body = f.fixture.plan.body;

@@ -26,6 +26,12 @@ vi.mock('node:child_process', async importOriginal => {
     execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
       faults.inspectorCalls += 1;
       if (faults.inspector) throw new Error('injected process inspection failure');
+      if (String(args[0]).endsWith('powershell.exe')) {
+        expect(args[1]).toContain('-NonInteractive');
+        expect(args[1]).toContainEqual(expect.stringContaining('GetProcessById(' + process.pid + ')'));
+        return '133804387800000000\r\n';
+      }
+      if (process.platform === 'win32') throw new Error('unexpected Windows process inspector');
       return actual.execFileSync(...args);
     },
   };
@@ -34,6 +40,21 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(() => { faults.lease = false; faults.inspector = false; faults.inspectorCalls = 0; vi.restoreAllMocks(); });
 
 describe('session admission owner establishment failures', () => {
+  it('checks Windows process birth before allowing a second owner', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'admission-windows-'));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      const first = acquireCreationAdmission(dir, 't_windows');
+      expect(first.acquired).toBe(true);
+      expect(acquireCreationAdmission(dir, 't_windows', 0)).toMatchObject({ acquired: false, reason: 'busy' });
+      expect(first.verify()).toBe(true);
+      first.release();
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('treats EPERM as an existing owner and does not block its shared task with an infrastructure error', () => {
     const dir = mkdtempSync(join(tmpdir(), 'admission-owner-eperm-'));
     try {

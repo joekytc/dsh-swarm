@@ -3,7 +3,7 @@ import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { isHostAbsolutePath as isAbsolute } from '../domain/path-containment.js';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { RepoBinding } from '../domain/execution-contract.js';
-import { isSafeBranchName, originTrackingRef } from '../domain/branch-name.js';
+import { baseCommitRefCandidates, isSafeBranchName } from '../domain/branch-name.js';
 import { canonicalizeAuthorizationPath, isPathInside, pathsOverlap } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree, worktreeGitEnv } from './worktree-binding.js';
 
@@ -48,13 +48,23 @@ async function prepare(bindings: readonly RepoBinding[], workspaceDir: string, s
     if (!isSafeBranchName(binding.targetBranch) || !binding.baselineSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(binding.baselineSha)) throw new Error('approved target branch and exact baseline SHA are required; correct the policy and retry');
     const baseline = await git(repo, ['rev-parse', '--verify', '--end-of-options', `${binding.baselineSha}^{commit}`], signal);
     if (baseline.toLowerCase() !== binding.baselineSha.toLowerCase()) throw new Error('approved baseline must resolve to the exact commit; refresh approval and retry');
-    const tracking = originTrackingRef(binding.baseBranch);
-    if (tracking && approvedWorktreePath(binding)) {
-      const current = await git(repo, ['rev-parse', '--verify', '--end-of-options', tracking + '^{commit}'], signal);
-      if (current !== baseline) throw new Error('Remote-tracking baseline changed; refresh the checklist and request approval again');
-    } else if (binding.baseBranch) {
-      const branch = await git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal);
-      if (branch !== binding.baseBranch) throw new Error(`repository base branch ${branch} differs from ${binding.baseBranch}; restore the approved base branch and retry`);
+    if (binding.baseBranch) {
+      if (approvedWorktreePath(binding)) {
+        // Worktree creation uses baselineSha; the main checkout may stay on
+        // any branch. Verify the approved base ref still names that commit.
+        let current: string | null = null;
+        for (const ref of baseCommitRefCandidates(binding.baseBranch)) {
+          try {
+            current = await git(repo, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}'], signal);
+            break;
+          } catch { /* try the next candidate ref */ }
+        }
+        if (!current) throw new Error(`approved base branch ${binding.baseBranch} is unavailable; refresh the checklist and request approval again`);
+        if (current !== baseline) throw new Error('Approved base baseline changed; refresh the checklist and request approval again');
+      } else {
+        const branch = await git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal);
+        if (branch !== binding.baseBranch) throw new Error(`repository base branch ${branch} differs from ${binding.baseBranch}; restore the approved base branch and retry`);
+      }
     }
     let execution: string;
     if (binding.executionMode === 'in-repo-worktree') {

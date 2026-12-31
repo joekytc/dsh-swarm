@@ -1431,10 +1431,13 @@ export function runtimeGreenWindowForRun(
   obligationId: string,
 ): RuntimeQualityWindow | undefined {
   const binding = state.runtime.qualityRunBindings.get(run.requestId);
-  if (!binding) return undefined;
+  if (!binding || binding.identity.target.kind !== 'task' || binding.identity.target.taskId !== run.taskId
+    || binding.identity.target.chainId !== run.chainId || binding.identity.sessionId !== run.sessionId) return undefined;
   return binding.windowIds.map(id => state.runtime.qualityWindows.get(id))
     .find((window): window is RuntimeQualityWindow => !!window && window.chainId === run.chainId
-      && window.scope.kind === 'green' && window.scope.obligationId === obligationId);
+      && window.scope.kind === 'green' && window.scope.obligationId === obligationId
+      && window.policyRef === `${run.policyRef.id}@${run.policyRef.revision}:${run.policyRef.digest}`
+      && window.planRef === `${run.planRef.id}@${run.planRef.revision}:${run.planRef.digest}`);
 }
 
 /** The one contract-scoped window query for a review lineage. */

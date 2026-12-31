@@ -1,9 +1,16 @@
-import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, RiskInput, PtDecision, RiskKey, RepoBinding } from './execution-contract.js';
+import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, RunAssessment, CodeState, RiskInput, PtDecision, RiskKey, RepoBinding, VerificationScope, VerificationItem } from './execution-contract.js';
 export declare function executionSourceIssue(ref: string, repos: readonly string[], selected: number): string | null;
 export declare function canonicalExecutionSourceRefs(refs: readonly string[], repoDir?: string): string[];
 export declare function validatePolicy(raw: unknown): OperationResult<PolicyBody>;
 export declare function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody>;
 export declare function validateProposedPlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody>;
+export declare function verificationScopeIssue(plan: PlanBody, policy: PolicyBody): Extract<OperationResult<never>, {
+    ok: false;
+}> | null;
+export declare function verifiedItemScope(item: VerificationItem, policy: PolicyBody): VerificationScope | undefined;
+/** Scoped nonzero passes are issued only for complete Vitest files with out-of-scope assertion failures. */
+export declare function scopeNotice(assessment: RunAssessment | undefined): string | null;
+export declare function acceptedVerificationExit(run: RunRecord, assessment: RunAssessment, item: VerificationItem, policy: PolicyBody): boolean;
 export declare function commandSelectionFiles(items: PlanBody['items'], repoIndex?: number): string[];
 export declare function repositorySnapshotFiles(items: PlanBody['items'], policy: PolicyBody, repoIndex: number): string[];
 export declare function greenSelectionIssue(items: PlanBody['items'], policy?: PolicyBody, itemId?: string): {

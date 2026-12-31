@@ -217,7 +217,7 @@ describe('conversation completion receipt', () => {
     expect(status.textContent).not.toContain('待你决定');
   });
 
-  it('points a formal D revision decision at the owning-session Ask Me candidate', () => {
+  it('points a formal D revision decision at the D card Ask Me candidate', () => {
     const { board, store } = fixture('running');
     const task = board.tasks.get('t_d')!;
     board.tasks.set(task.id, { ...task, status: 'blocked' });
@@ -234,7 +234,7 @@ describe('conversation completion receipt', () => {
     fireEvent.click(screen.getByRole('button', { name: '展开待你决定详情' }));
     const decision = screen.getByRole('note', { name: '待你决定' });
     expect(decision.textContent).toContain('待批准方法修订');
-    expect(decision.textContent).toContain('kanban_approve_tdd_revision(rev-receipt-7)');
+    expect(decision.textContent).toContain('在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗（rev-receipt-7）');
     expect(decision.textContent).not.toContain('等待 D 通过受控修订路径');
   });
 
@@ -260,7 +260,7 @@ describe('conversation completion receipt', () => {
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     fireEvent.click(screen.getByRole('button', { name: '展开待你决定详情' }));
     const decision = screen.getByRole('note', { name: '待你决定' });
-    expect(decision.textContent).toContain('kanban_approve_tdd_revision(rev-from-events-1)');
+    expect(decision.textContent).toContain('在原 D 卡会话通过 Ask Me 批准或拒绝，输入 /resume 可重开弹窗（rev-from-events-1）');
   });
 
   it('shows system-managed waiting as a single dismissible error line', () => {

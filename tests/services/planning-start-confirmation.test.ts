@@ -271,3 +271,30 @@ it('renews an expired unused decision once and never creates another chain for a
     expect(ask).toHaveBeenCalledTimes(2);
   } finally { clock.mockRestore(); OPENSPEC_FIRST_CARD.timeoutMs = previousTimeout; rmSync(root, { recursive: true, force: true }); }
 });
+
+it('accepts a worktree plan whose baseBranch is bare master while the main checkout stays on another branch', async () => {
+  const f = fixture();
+  const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
+  try {
+    execFileSync('git', ['-C', f.repoDir, 'branch', 'master', 'HEAD']);
+    const baseSha = execFileSync('git', ['-C', f.repoDir, 'rev-parse', 'master'], { encoding: 'utf8' }).trim();
+    const checklist: PlanningChecklist = {
+      ...f.checklist,
+      targetBranch: 'feat/work',
+      targetRepos: [{
+        role: 'primary', path: f.repoDir, baseBranch: 'master', baselineSha: baseSha,
+        targetBranch: 'feat/work', mergeTarget: null,
+        executionDir: join(f.repoDir, '.worktree', 'feat-work'),
+      }],
+    };
+    const policyCandidate = buildPlanningPolicyCandidate(checklist, baseSha);
+    const accepted = await requestPlanningStart({ ...f, checklist, policyCandidate, userQuestions: { ask } });
+    expect(accepted, JSON.stringify(accepted)).toMatchObject({ ok: true });
+    expect(ask).toHaveBeenCalledTimes(1);
+
+    execFileSync('git', ['-C', f.repoDir, 'switch', '-q', 'master']);
+    execFileSync('git', ['-C', f.repoDir, 'commit', '-q', '--allow-empty', '-m', 'master drifted']);
+    const drifted = await requestPlanningStart({ ...f, checklist, policyCandidate, userQuestions: { ask } });
+    expect(drifted).toEqual({ ok: false, reason: 'planning-baseline-review-required' });
+  } finally { rmSync(f.repoDir, { recursive: true, force: true }); }
+});

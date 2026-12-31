@@ -273,13 +273,15 @@ describe('ContractExecution', () => {
     expect(fixture.lastResolve?.command).toBe(`'pnpm' 'test' '--' '${SELECTED_TEST_FILE.replaceAll("'", "'\\''")}'`);
   });
 
-  it('runs a source-bound project test script within the approved file selection', async () => {
+  it.each(['npm', 'pnpm', 'yarn', 'bun', 'pnpm-exact', 'pnpm-wide', 'pnpm-missing'])('runs a source-bound %s project script within the approved file selection', async variant => {
+    const manager = variant.split('-')[0]!;
+    const measured = variant.startsWith('pnpm-');
     const fixture = createContractExecutionFixture();
     const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'contract-project-method-')));
     try {
       const manifestPath = join(worktree, 'package.json');
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'test:unit': 'vitest run && rm -rf .' },
       }));
       const sourceRef = 'package.json#scripts.test:unit';
@@ -298,7 +300,8 @@ describe('ContractExecution', () => {
       fixture.index.consumedApprovals.set(approval.id, canonicalDigest(approval));
       fixture.index.policies.set('policy-1:1', policy);
       const priorPlan = fixture.index.plans.get('plan-1:1')!;
-      const planBody = { ...priorPlan.body, policyRef };
+      const planBody = { ...priorPlan.body, policyRef, items: priorPlan.body.items.map(item =>
+        measured ? { ...item, verificationType: 'test' as const } : item) };
       const planRef = { ...priorPlan.ref, digest: canonicalDigest(planBody) };
       fixture.index.plans.set('plan-1:1', { ...priorPlan, ref: planRef, body: planBody });
       fixture.index.active.set('chain-1', { policyRef, planRef });
@@ -322,7 +325,7 @@ describe('ContractExecution', () => {
       expect(fixture.trace).not.toContain('execute');
 
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'pretest:unit': 'npm install', 'test:unit': 'vitest run' },
       }));
       const lifecycle = await execution.run(request);
@@ -331,21 +334,31 @@ describe('ContractExecution', () => {
       expect(fixture.trace).not.toContain('execute');
 
       writeFileSync(manifestPath, JSON.stringify({
-        packageManager: 'npm@10.0.0',
+        packageManager: manager + '@10.0.0',
         scripts: { 'test:unit': 'vitest run' },
       }));
-      fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+      const file = variant === 'pnpm-missing' ? 'other.test.ts' : SELECTED_TEST_FILE;
+      const modules = [file, ...(variant === 'pnpm-wide' ? ['unrelated.test.ts'] : [])].map(name =>
+        ({ file: join(worktree, name), state: 'passed', errors: 0, cases: ['passed'] }));
+      const text = measured ? 'DSH_VITEST_REPORT ' + JSON.stringify({ reason: 'passed', unhandled: 0, modules }) : 'Tests: 1 passed';
+      fixture.setResult({ stdout: { text, truncated: false } });
 
       const record = runValue(await execution.run(request));
 
-      expect(record.argv).toEqual(['npm', 'run', 'test:unit', '--', SELECTED_TEST_FILE]);
+      const prefix = manager === 'npm' ? ['npm', 'run', 'test:unit', '--'] : [manager, 'run', 'test:unit'];
+      if (measured) {
+        expect(record.argv).toEqual([...prefix, SELECTED_TEST_FILE, '--allowOnly=false', '--reporter',
+          expect.stringContaining('verification-vitest-reporter')]);
+        expect(assessmentFor(fixture, record.id)?.category).toBe(variant === 'pnpm-exact' ? 'satisfied' : 'unknown');
+        expect(fixture.index.failureLedger.size).toBe(0);
+      } else expect(record.argv).toEqual([...prefix, SELECTED_TEST_FILE]);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.request.methodSourceRef).toBe(sourceRef);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.argv).toEqual(record.argv);
       expect(fixture.index.pendingRuns.get(request.requestId)?.request.runner).toBe('vitest');
       expect(snapshotFiles).toHaveLength(2);
       expect(snapshotFiles[0]).toContain('package.json');
       expect(snapshotFiles[1]).toContain('package.json');
-      expect(fixture.lastResolve?.['command']).toContain("'npm' 'run' 'test:unit' '--'");
+      expect(fixture.lastResolve?.['command']).toContain(prefix.map(arg => "'" + arg + "'").join(' '));
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }
@@ -1089,9 +1102,9 @@ describe('ContractExecution', () => {
     expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
-  it('partial input coverage can record a run but never upgrades an explicit report to acceptance', async () => {
+  it.each([0, 1])('records incomplete input coverage without certification or debit (exit: %s)', async exitCode => {
     const fixture = createContractExecutionFixture();
-    fixture.setResult({ stdout: { text: 'Tests: 2 passed', truncated: false } });
+    fixture.setResult({ exitCode, stdout: { text: exitCode ? 'Tests: 2 failed' : 'Tests: 2 passed', truncated: false } });
     const repo: RepoBinding = { repoDir: '/repo', commonGitDir: '/repo/.git', baselineSha: null, targetBranch: 'main' };
     const before = codeState(repo, '/repo/.worktrees/feature', 'source-before', 'partial');
     const after = codeState(repo, '/repo/.worktrees/feature', 'source-before', 'partial');
@@ -1101,7 +1114,27 @@ describe('ContractExecution', () => {
     const record = runValue(await execution.run(fixture.request));
 
     expect(record.before.inputCoverage).toBe('partial');
-    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: 2 });
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: 2, failureObligationIds: [] });
+  });
+
+  it('keeps a live request running when another execution instance receives the same request', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+    const release = fixture.holdResult();
+    const original = await createExecution(fixture);
+    const competing = await createExecution(fixture);
+    const pending = original.run(fixture.request);
+    try {
+      await fixture.waitUntilResult();
+      expect(await competing.run(fixture.request)).toMatchObject({ ok: false, code: 'run-request-active' });
+      expect(fixture.index.pendingRuns.get(fixture.request.requestId)?.state).toBe('running');
+    } finally {
+      release();
+      await pending;
+    }
+    const run = runValue(await pending);
+    expect(runValue(await competing.run(fixture.request)).id).toBe(run.id);
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
   it('run-requested CAS 核对预算快照，快照期间额度变化时不启动宿主', async () => {
@@ -1132,18 +1165,24 @@ describe('ContractExecution', () => {
     expect(assessmentFor(fixture, record.id)?.category).toBe('infrastructure');
   });
 
-  it('保存可复制的完整 spill，同时保留裁尾 inline 不构成报告结论', async () => {
+  it.each([false, true])('assesses the same complete spill on first write and recovery (recover: %s)', async recover => {
     const fixture = createContractExecutionFixture();
     const spillPath = '/host/spills/stdout.log';
-    fixture.setSpill(spillPath, 'complete report: Tests: 2 passed\n');
+    const report = 'Tests: 2 passed\n' + 'x'.repeat(80_000);
+    fixture.setSpill(spillPath, report);
     fixture.setResult({ stdout: { text: 'tail', truncated: true, spillPath } });
     const execution = await createExecution(fixture);
-
-    const record = runValue(await execution.run(fixture.request));
-
+    if (recover) fixture.setCommitFailure('contract/run-assessed');
+    const result = await execution.run(fixture.request);
+    if (recover) {
+      expect(result).toMatchObject({ ok: false, code: 'run-assessment-cas-failed' });
+      fixture.setCommitFailure(null);
+    }
+    const record = runValue(recover ? await execution.run(fixture.request) : result);
     expect(record.stdout.complete).toBe(true);
-    expect(fixture.artifacts.output.get(`${record.id}/stdout`)).toBe('complete report: Tests: 2 passed\n');
-    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: null });
+    expect(fixture.artifacts.output.get(`${record.id}/stdout`)).toBe(report);
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'satisfied', caseCount: 2 });
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
   it('缺少 spill 时仅保存不完整尾部，并保持 unknown', async () => {
